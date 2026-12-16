@@ -19,6 +19,18 @@ export const ReviewController = {
     });
   }),
 
+  getFeaturedReviews: catchAsync(async (req: Request, res: Response) => {
+    const limit = req.query.limit ? Number(req.query.limit) : undefined;
+    const reviews = await ReviewService.getFeaturedReviews(limit);
+
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "Featured reviews retrieved successfully",
+      data: { reviews },
+    });
+  }),
+
   getReviewsByListing: catchAsync(async (req: Request, res: Response) => {
     const { id } = req.params;
     const { reviews, meta } = await ReviewService.getReviewsByListing(

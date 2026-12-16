@@ -1,16 +1,14 @@
 import httpStatus from "http-status";
-import { prisma } from "../../config/prisma";
+import { prisma, TxClient } from "../../config/prisma";
 import { AppError } from "../../errorHelpers/AppError";
 import { QueryBuilder } from "../../utils/QueryBuilder";
-import {
-  ICreateReviewPayload,
-  IReviewResponse,
-} from "./review.interface";
+import { ICreateReviewPayload, IReviewResponse } from "./review.interface";
+import { ReviewRecord } from "../../interfaces/prisma.types";
 
 export const ReviewService = {
   async createReview(
     touristId: string,
-    payload: ICreateReviewPayload
+    payload: ICreateReviewPayload,
   ): Promise<IReviewResponse> {
     // Get booking to verify it exists and belongs to tourist
     const booking = await prisma.booking.findUnique({
@@ -29,7 +27,7 @@ export const ReviewService = {
     if (booking.touristId !== touristId) {
       throw new AppError(
         httpStatus.FORBIDDEN,
-        "You can only review your own bookings"
+        "You can only review your own bookings",
       );
     }
 
@@ -37,7 +35,7 @@ export const ReviewService = {
     if (booking.status !== "COMPLETED") {
       throw new AppError(
         httpStatus.BAD_REQUEST,
-        "You can only review completed bookings"
+        "You can only review completed bookings",
       );
     }
 
@@ -45,44 +43,95 @@ export const ReviewService = {
     if (booking.review) {
       throw new AppError(
         httpStatus.CONFLICT,
-        "You have already reviewed this booking"
+        "You have already reviewed this booking",
       );
     }
 
-    // Create review
-    const review = await prisma.review.create({
-      data: {
-        bookingId: payload.bookingId,
-        listingId: booking.listingId,
-        touristId,
-        rating: payload.rating,
-        title: payload.title,
-        comment: payload.comment,
-      },
-      include: {
-        tourist: {
-          include: {
-            profile: true,
+    // The review and the listing's rating stats are written together.
+    const review = await prisma.$transaction(async (tx) => {
+      const created = await tx.review.create({
+        data: {
+          bookingId: payload.bookingId,
+          listingId: booking.listingId,
+          touristId,
+          rating: payload.rating,
+          title: payload.title,
+          comment: payload.comment,
+        },
+        include: {
+          tourist: {
+            include: {
+              profile: true,
+            },
+          },
+          listing: {
+            select: {
+              id: true,
+              title: true,
+            },
           },
         },
-        listing: {
-          select: {
-            id: true,
-            title: true,
-          },
-        },
-      },
-    });
+      });
 
-    // Update listing's average rating and total reviews
-    await this.updateListingRatingStats(booking.listingId);
+      await this.updateListingRatingStats(booking.listingId, tx);
+      return created;
+    });
 
     return this.mapReviewToResponse(review);
   },
 
+  /**
+   * Recent well-rated reviews with a written comment, for the homepage.
+   * Public: only first names, avatars and the tour are exposed.
+   */
+  async getFeaturedReviews(limit = 6) {
+    const reviews = await prisma.review.findMany({
+      where: {
+        rating: { gte: 4 },
+        comment: { not: null },
+        NOT: { comment: "" },
+        listing: { status: "ACTIVE", deletedAt: null },
+      },
+      orderBy: [{ rating: "desc" }, { createdAt: "desc" }],
+      take: Math.min(Math.max(limit, 1), 12),
+      select: {
+        id: true,
+        rating: true,
+        title: true,
+        comment: true,
+        createdAt: true,
+        tourist: {
+          select: {
+            name: true,
+            profile: { select: { avatarUrl: true, city: true, country: true } },
+          },
+        },
+        listing: { select: { id: true, title: true, city: true, country: true } },
+      },
+    });
+
+    return reviews.map((review) => ({
+      id: review.id,
+      rating: review.rating,
+      title: review.title,
+      comment: review.comment,
+      createdAt: review.createdAt,
+      tourist: {
+        // First name only: this list is shown to everyone
+        name: review.tourist.name.split(" ")[0],
+        avatarUrl: review.tourist.profile?.avatarUrl ?? null,
+        location:
+          [review.tourist.profile?.city, review.tourist.profile?.country]
+            .filter(Boolean)
+            .join(", ") || null,
+      },
+      listing: review.listing,
+    }));
+  },
+
   async getReviewsByListing(
     listingId: string,
-    query: Record<string, string>
+    query: Record<string, string>,
   ): Promise<{
     reviews: IReviewResponse[];
     meta: { page: number; limit: number; totalPage: number; total: number };
@@ -116,7 +165,7 @@ export const ReviewService = {
       });
 
     const [reviews, meta] = await Promise.all([
-      queryBuilder.build(),
+      queryBuilder.build<ReviewRecord>(),
       queryBuilder.getMeta(),
     ]);
 
@@ -126,9 +175,12 @@ export const ReviewService = {
     };
   },
 
-  async updateListingRatingStats(listingId: string): Promise<void> {
+  async updateListingRatingStats(
+    listingId: string,
+    db: TxClient = prisma,
+  ): Promise<void> {
     // Calculate average rating and total reviews
-    const stats = await prisma.review.aggregate({
+    const stats = await db.review.aggregate({
       where: { listingId },
       _avg: {
         rating: true,
@@ -142,7 +194,7 @@ export const ReviewService = {
     const totalReviews = stats._count.id || 0;
 
     // Update listing
-    await prisma.listing.update({
+    await db.listing.update({
       where: { id: listingId },
       data: {
         avgRating: Math.round(avgRating * 10) / 10, // Round to 1 decimal place
@@ -152,7 +204,7 @@ export const ReviewService = {
   },
 
   // Helper method to map Prisma review to response format
-  mapReviewToResponse(review: any): IReviewResponse {
+  mapReviewToResponse(review: ReviewRecord): IReviewResponse {
     return {
       id: review.id,
       bookingId: review.bookingId,
@@ -183,4 +235,3 @@ export const ReviewService = {
     };
   },
 };
-
