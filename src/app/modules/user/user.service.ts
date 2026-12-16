@@ -9,6 +9,8 @@ import {
   IUpdateProfilePayload,
   IUserProfileResponse,
 } from "./user.interface";
+import { revokeAllUserTokens } from "../../utils/userTokens";
+import { toCents } from "../../utils/money";
 
 export const UserService = {
   async getMyProfile(userId: string): Promise<IUserProfileResponse> {
@@ -222,7 +224,7 @@ export const UserService = {
         where: { userId },
         data: {
           expertise: payload.expertise,
-          dailyRate: payload.dailyRate,
+          dailyRateCents: payload.dailyRate === undefined ? undefined : toCents(payload.dailyRate),
           experienceYears: payload.experienceYears,
           verificationStatus: payload.verificationStatus,
         },
@@ -244,7 +246,7 @@ export const UserService = {
         data: {
           userId,
           expertise: payload.expertise || [],
-          dailyRate: payload.dailyRate,
+          dailyRateCents: payload.dailyRate === undefined ? undefined : toCents(payload.dailyRate),
           experienceYears: payload.experienceYears,
           verificationStatus: payload.verificationStatus || "PENDING",
         },
@@ -306,7 +308,7 @@ export const UserService = {
       data: {
         userId,
         expertise: payload.expertise,
-        dailyRate: payload.dailyRate,
+        dailyRateCents: payload.dailyRate === undefined ? undefined : toCents(payload.dailyRate),
         experienceYears: payload.experienceYears,
         verificationStatus: "PENDING",
       },
@@ -365,5 +367,9 @@ export const UserService = {
         password: newPasswordHash,
       },
     });
+
+    // Sign out every session, so anyone holding an old session loses access.
+    // The frontend signs the user straight back in with the new password.
+    await revokeAllUserTokens(userId);
   },
 };
