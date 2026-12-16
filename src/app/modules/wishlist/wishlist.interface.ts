@@ -14,15 +14,3 @@ export interface IWishlistItem {
     images?: Array<{ url: string }>;
   };
 }
-
-export interface IWishlistResponse {
-  success: boolean;
-  data: IWishlistItem[];
-  pagination?: {
-    page: number;
-    limit: number;
-    total: number;
-    totalPages: number;
-  };
-}
-
