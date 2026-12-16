@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import httpStatus from "http-status";
 import { prisma } from "../../config/prisma";
 import { AppError } from "../../errorHelpers/AppError";
@@ -7,6 +8,7 @@ import {
   ICreateAvailabilitySlotPayload,
   IUpdateAvailabilitySlotPayload,
 } from "./availability.interface";
+import { AvailabilitySlotRecord } from "../../interfaces/prisma.types";
 
 export const AvailabilityService = {
   async createAvailabilitySlot(
@@ -51,7 +53,7 @@ export const AvailabilityService = {
     slots: IAvailabilitySlotResponse[];
     meta: { page: number; limit: number; totalPage: number; total: number };
   }> {
-    const baseFilter: any = {};
+    const baseFilter: Prisma.AvailabilitySlotWhereInput = {};
 
     // If guideId is provided (from authenticated user), filter by it
     // Otherwise use guideId from query if present
@@ -81,13 +83,13 @@ export const AvailabilityService = {
     }
 
     // Use QueryBuilder for consistent query handling
-    const queryBuilder = new QueryBuilder(prisma.availabilitySlot, filteredQuery)
+    const queryBuilder = new QueryBuilder<Prisma.AvailabilitySlotWhereInput>(prisma.availabilitySlot, filteredQuery)
       .filter(baseFilter)
       .sort({ createdAt: "desc" })
       .paginate();
 
     const [slots, meta] = await Promise.all([
-      queryBuilder.build(),
+      queryBuilder.build<AvailabilitySlotRecord>(),
       queryBuilder.getMeta(),
     ]);
 
@@ -197,7 +199,7 @@ export const AvailabilityService = {
   },
 
   // Helper method to map Prisma slot to response format
-  mapSlotToResponse(slot: any): IAvailabilitySlotResponse {
+  mapSlotToResponse(slot: AvailabilitySlotRecord): IAvailabilitySlotResponse {
     return {
       id: slot.id,
       guideId: slot.guideId,
