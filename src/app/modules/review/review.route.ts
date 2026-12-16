@@ -5,6 +5,7 @@ import { validateRequest } from "../../middlewares/validateRequest";
 import { ReviewController } from "./review.controller";
 import {
   createReviewSchema,
+  getFeaturedReviewsSchema,
   getReviewsByListingSchema,
 } from "./review.validation";
 
@@ -21,6 +22,17 @@ router.post(
   requireTourist,
   validateRequest(createReviewSchema),
   ReviewController.createReview
+);
+
+/*
+ * GET /api/reviews/featured
+ * Recent 4-5 star reviews with a comment, for the homepage
+ * Public endpoint (no auth required)
+ */
+router.get(
+  "/featured",
+  validateRequest(getFeaturedReviewsSchema),
+  ReviewController.getFeaturedReviews
 );
 
 /*

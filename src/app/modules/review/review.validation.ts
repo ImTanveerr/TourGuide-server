@@ -13,6 +13,12 @@ export const createReviewSchema = z.object({
   }),
 });
 
+export const getFeaturedReviewsSchema = z.object({
+  query: z.object({
+    limit: z.string().regex(/^\d+$/, "Limit must be a number").optional(),
+  }),
+});
+
 export const getReviewsByListingSchema = z.object({
   params: z.object({
     id: z.string().min(1, "Listing ID is required"),
