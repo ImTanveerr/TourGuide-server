@@ -5,8 +5,9 @@ import { AuthController } from "./auth.controller";
 import {
   loginSchema,
   registerSchema,
-  resendOTPSchema,
-  verifyOTPSchema,
+  // [OTP DISABLED]
+  // resendOTPSchema,
+  // verifyOTPSchema,
 } from "./auth.validation";
 
 const router = Router();
@@ -43,11 +44,12 @@ router.post("/login", validateRequest(loginSchema), AuthController.login);
  * @param {string} req.body.otp - The OTP code
  * @returns {Object} The response containing the authentication tokens
  */
-router.post(
-  "/verify-otp",
-  validateRequest(verifyOTPSchema),
-  AuthController.verifyOTP
-);
+// [OTP DISABLED]
+// router.post(
+//   "/verify-otp",
+//   validateRequest(verifyOTPSchema),
+//   AuthController.verifyOTP
+// );
 
 /*
  * POST /api/auth/resend-otp
@@ -56,11 +58,12 @@ router.post(
  * @param {string} req.body.email - The user's email
  * @returns {Object} The response containing the success message
  */
-router.post(
-  "/resend-otp",
-  validateRequest(resendOTPSchema),
-  AuthController.resendOTP
-);
+// [OTP DISABLED]
+// router.post(
+//   "/resend-otp",
+//   validateRequest(resendOTPSchema),
+//   AuthController.resendOTP
+// );
 
 /*
  * GET /api/auth/me

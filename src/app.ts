@@ -6,7 +6,8 @@ import httpStatus from "http-status";
 import morgan from "morgan";
 import rateLimit from "express-rate-limit";
 
-import "./app/config/redis"; // Initialize Redis connection
+// [OTP DISABLED] Redis is only used for OTP, so it is not connected while OTP is paused.
+// import "./app/config/redis"; // Initialize Redis connection
 import { globalErrorHandler } from "./app/middlewares/globalErrorHandler";
 import { notFoundHandler } from "./app/middlewares/notFound";
 import apiRouter from "./app/routes";

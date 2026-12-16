@@ -13,7 +13,8 @@ export const AuthController = {
       statusCode: httpStatus.CREATED,
       success: true,
       message:
-        "Registration successful. Please verify your email with the OTP sent to your inbox.",
+        // [OTP DISABLED] Restore: "Registration successful. Please verify your email with the OTP sent to your inbox.",
+        "Registration successful. You can now log in.",
       data: {
         user: result.user,
       },

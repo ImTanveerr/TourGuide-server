@@ -70,12 +70,13 @@ export const checkAuth = async (
       );
     }
 
-    if (!user.isEmailVerified) {
-      throw new AppError(
-        httpStatus.FORBIDDEN,
-        "Email address is not verified. Please verify your email."
-      );
-    }
+    // [OTP DISABLED] Email verification is not enforced while OTP is paused.
+    // if (!user.isEmailVerified) {
+    //   throw new AppError(
+    //     httpStatus.FORBIDDEN,
+    //     "Email address is not verified. Please verify your email."
+    //   );
+    // }
 
     // For GUIDE and ADMIN, check if account is approved
     if (user.role !== "TOURIST" && !user.isApproved) {
