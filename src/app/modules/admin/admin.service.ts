@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import httpStatus from "http-status";
 import { prisma } from "../../config/prisma";
 import { AppError } from "../../errorHelpers/AppError";
@@ -9,16 +10,17 @@ import {
   IAdminListingUpdatePayload,
   IAdminUserUpdatePayload,
 } from "./admin.interface";
+import { fromCents } from "../../utils/money";
 
 export const AdminService = {
   async getUsers(query: Record<string, string>): Promise<{
-    users: any[];
+    users: unknown[];
     meta: { page: number; limit: number; totalPage: number; total: number };
   }> {
-    const baseFilter: any = {};
+    const baseFilter: Prisma.UserWhereInput = {};
 
     if (query.role) {
-      baseFilter.role = query.role;
+      baseFilter.role = query.role as Prisma.UserWhereInput["role"];
     }
 
     if (query.isBanned !== undefined) {
@@ -29,7 +31,7 @@ export const AdminService = {
       baseFilter.isApproved = query.isApproved === "true";
     }
 
-    const queryBuilder = new QueryBuilder(prisma.user, query)
+    const queryBuilder = new QueryBuilder<Prisma.UserWhereInput>(prisma.user, query)
       .filter(baseFilter)
       .search(["name", "email"])
       .sort({ createdAt: "desc" })
@@ -40,12 +42,13 @@ export const AdminService = {
       });
 
     const [users, meta] = await Promise.all([
-      queryBuilder.build(),
+      queryBuilder.build<
+        Prisma.UserGetPayload<{ include: { profile: true; guideProfile: true } }>
+      >(),
       queryBuilder.getMeta(),
     ]);
 
-    // Remove sensitive data
-    const sanitizedUsers = users.map((user: any) => ({
+    const sanitizedUsers = users.map((user) => ({
       id: user.id,
       name: user.name,
       email: user.email,
@@ -68,7 +71,7 @@ export const AdminService = {
   async updateUser(
     userId: string,
     payload: IAdminUserUpdatePayload
-  ): Promise<any> {
+  ): Promise<unknown> {
     const user = await prisma.user.findUnique({
       where: { id: userId },
     });
@@ -77,7 +80,7 @@ export const AdminService = {
       throw new AppError(httpStatus.NOT_FOUND, "User not found");
     }
 
-    const updateData: any = {};
+    const updateData: Prisma.UserUpdateInput = {};
 
     if (payload.isBanned !== undefined) {
       updateData.isBanned = payload.isBanned;
@@ -111,28 +114,26 @@ export const AdminService = {
       },
     });
 
-    // Remove password
-    const { password, ...userWithoutPassword } = updated;
-    return userWithoutPassword;
+    return updated; // password is omitted globally (config/prisma.ts)
   },
 
   async getListings(query: Record<string, string>): Promise<{
-    listings: any[];
+    listings: unknown[];
     meta: { page: number; limit: number; totalPage: number; total: number };
   }> {
-    const baseFilter: any = {
+    const baseFilter: Prisma.ListingWhereInput = {
       deletedAt: null,
     };
 
     if (query.status) {
-      baseFilter.status = query.status;
+      baseFilter.status = query.status as Prisma.ListingWhereInput["status"];
     }
 
     if (query.guideId) {
       baseFilter.guideId = query.guideId;
     }
 
-    const queryBuilder = new QueryBuilder(prisma.listing, query)
+    const queryBuilder = new QueryBuilder<Prisma.ListingWhereInput>(prisma.listing, query)
       .filter(baseFilter)
       .search(["title", "description", "city"])
       .sort({ createdAt: "desc" })
@@ -165,7 +166,7 @@ export const AdminService = {
   async updateListing(
     listingId: string,
     payload: IAdminListingUpdatePayload
-  ): Promise<any> {
+  ): Promise<unknown> {
     const listing = await prisma.listing.findUnique({
       where: { id: listingId },
       include: { guide: true },
@@ -175,7 +176,7 @@ export const AdminService = {
       throw new AppError(httpStatus.NOT_FOUND, "Listing not found");
     }
 
-    const updateData: any = {};
+    const updateData: Prisma.ListingUpdateInput = {};
 
     if (payload.status !== undefined) {
       updateData.status = payload.status;
@@ -230,14 +231,20 @@ export const AdminService = {
         prisma.booking.count(),
       ]);
 
-    // Get revenue stats
-    const payments = await prisma.payment.findMany({
-      where: { status: "SUCCEEDED" },
-      include: { booking: true },
-    });
-
-    const totalRevenue = payments.reduce((sum, p) => sum + p.amount, 0);
-    const platformFees = payments.reduce((sum, p) => sum + (p.booking.platformFee || 0), 0);
+    // Revenue totals, computed by the database (previously every payment row
+    // was loaded into memory and summed in JavaScript).
+    const [revenueTotals, feeTotals] = await Promise.all([
+      prisma.payment.aggregate({
+        where: { status: "SUCCEEDED" },
+        _sum: { amountCents: true },
+      }),
+      prisma.booking.aggregate({
+        where: { payment: { status: "SUCCEEDED" } },
+        _sum: { platformFeeCents: true },
+      }),
+    ]);
+    const totalRevenue = fromCents(revenueTotals._sum?.amountCents ?? 0);
+    const platformFees = fromCents(feeTotals._sum?.platformFeeCents ?? 0);
 
     // Bookings by status
     const bookingsByStatusRaw = await prisma.booking.groupBy({
@@ -250,38 +257,29 @@ export const AdminService = {
       bookingsByStatus[item.status] = item._count.id;
     });
 
-    // Bookings by month (last 12 months)
+    // Bookings and revenue per month for the last 12 months, grouped in SQL
+    // (previously every booking of the year was loaded and grouped in JS).
     const twelveMonthsAgo = new Date();
     twelveMonthsAgo.setMonth(twelveMonthsAgo.getMonth() - 12);
 
-    const bookingsByMonthRaw = await prisma.booking.findMany({
-      where: {
-        createdAt: { gte: twelveMonthsAgo },
-      },
-      include: {
-        payment: true,
-      },
-    });
+    const monthlyRows = await prisma.$queryRaw<
+      { month: string; count: number; revenue: number }[]
+    >(Prisma.sql`
+      SELECT to_char(date_trunc('month', b."createdAt"), 'YYYY-MM') AS "month",
+             COUNT(*)::int AS "count",
+             (COALESCE(SUM(p."amountCents") FILTER (WHERE p."status" = 'SUCCEEDED'), 0) / 100.0)::float AS "revenue"
+      FROM "Booking" b
+      LEFT JOIN "Payment" p ON p."bookingId" = b."id"
+      WHERE b."createdAt" >= ${twelveMonthsAgo}
+      GROUP BY 1
+      ORDER BY 1
+    `);
 
-    const monthlyData: Record<string, { count: number; revenue: number }> = {};
-    bookingsByMonthRaw.forEach((booking) => {
-      const month = new Date(booking.createdAt).toISOString().slice(0, 7); // YYYY-MM
-      if (!monthlyData[month]) {
-        monthlyData[month] = { count: 0, revenue: 0 };
-      }
-      monthlyData[month].count++;
-      if (booking.payment?.status === "SUCCEEDED") {
-        monthlyData[month].revenue += booking.payment.amount;
-      }
-    });
-
-    const bookingsByMonth = Object.entries(monthlyData)
-      .map(([month, data]) => ({
-        month,
-        count: data.count,
-        revenue: data.revenue,
-      }))
-      .sort((a, b) => a.month.localeCompare(b.month));
+    const bookingsByMonth = monthlyRows.map((row) => ({
+      month: row.month,
+      count: row.count,
+      revenue: row.revenue,
+    }));
 
     // Top cities
     const topCitiesRaw = await prisma.listing.groupBy({
@@ -318,26 +316,25 @@ export const AdminService = {
 
     const guideMap = new Map(guides.map((g) => [g.id, g.name]));
 
-    const topGuides = await Promise.all(
-      topGuidesRaw.map(async (item) => {
-        const guidePayments = await prisma.payment.findMany({
-          where: {
-            booking: { guideId: item.guideId },
-            status: "SUCCEEDED",
-          },
-          include: { booking: true },
-        });
+    // Revenue for all top guides in ONE query (previously one query per guide).
+    const revenueRows =
+      guideIds.length > 0
+        ? await prisma.$queryRaw<{ guideId: string; revenue: number }[]>(Prisma.sql`
+            SELECT b."guideId" AS "guideId", (SUM(p."amountCents") / 100.0)::float AS "revenue"
+            FROM "Payment" p
+            JOIN "Booking" b ON b."id" = p."bookingId"
+            WHERE p."status" = 'SUCCEEDED' AND b."guideId" IN (${Prisma.join(guideIds)})
+            GROUP BY b."guideId"
+          `)
+        : [];
+    const revenueByGuide = new Map(revenueRows.map((row) => [row.guideId, row.revenue]));
 
-        const revenue = guidePayments.reduce((sum, p) => sum + p.amount, 0);
-
-        return {
-          guideId: item.guideId,
-          guideName: guideMap.get(item.guideId) || "Unknown",
-          bookings: item._count.id,
-          revenue,
-        };
-      })
-    );
+    const topGuides = topGuidesRaw.map((item) => ({
+      guideId: item.guideId,
+      guideName: guideMap.get(item.guideId) || "Unknown",
+      bookings: item._count.id,
+      revenue: revenueByGuide.get(item.guideId) ?? 0,
+    }));
 
     // Popular categories
     const popularCategoriesRaw = await prisma.listing.groupBy({
@@ -369,13 +366,14 @@ export const AdminService = {
   },
 
   async getBookings(query: Record<string, string>): Promise<{
-    bookings: any[];
+    bookings: unknown[];
     meta: { page: number; limit: number; totalPage: number; total: number };
   }> {
-    const baseFilter: any = {};
+    const baseFilter: Prisma.BookingWhereInput = {};
+    const dateRange: Prisma.DateTimeFilter = {};
 
     if (query.status) {
-      baseFilter.status = query.status;
+      baseFilter.status = query.status as Prisma.BookingWhereInput["status"];
     }
 
     if (query.touristId) {
@@ -392,14 +390,35 @@ export const AdminService = {
 
     // Handle date range filters
     if (query.dateFrom) {
-      baseFilter.date = { ...baseFilter.date, gte: new Date(query.dateFrom) };
+      dateRange.gte = new Date(query.dateFrom);
     }
 
     if (query.dateTo) {
-      baseFilter.date = { ...baseFilter.date, lte: new Date(query.dateTo) };
+      dateRange.lte = new Date(query.dateTo);
     }
 
-    const queryBuilder = new QueryBuilder(prisma.booking, query)
+    if (dateRange.gte || dateRange.lte) {
+      baseFilter.date = dateRange;
+    }
+
+    // Free-text search across the tour title and the people involved
+    const search = query.search?.trim();
+    if (search) {
+      const contains = { contains: search, mode: "insensitive" as const };
+      baseFilter.OR = [
+        { listing: { title: contains } },
+        { listing: { city: contains } },
+        { tourist: { name: contains } },
+        { tourist: { email: contains } },
+        { guide: { name: contains } },
+      ];
+    }
+
+    // Every filter is built above (dateFrom/dateTo/search are not columns), so
+    // the query builder must not turn raw query params into filters itself.
+    const queryBuilder = new QueryBuilder<Prisma.BookingWhereInput>(prisma.booking, query, {
+      allowedFilters: [],
+    })
       .filter(baseFilter)
       .sort({ createdAt: "desc" })
       .paginate()
