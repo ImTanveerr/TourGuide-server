@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { checkAuth } from "../../middlewares/checkAuth";
+import { checkAuth, optionalAuth } from "../../middlewares/checkAuth";
 import { requireGuide, requireGuideOrAdmin } from "../../middlewares/requireRole";
 import { validateRequest } from "../../middlewares/validateRequest";
 import { ListingController } from "./listing.controller";
@@ -18,6 +18,7 @@ const router = Router();
  */
 router.get(
   "/",
+  optionalAuth, // signed-in guides may see their own non-active listings
   validateRequest(getListingsQuerySchema),
   ListingController.getListings
 );
@@ -27,7 +28,7 @@ router.get(
  * Get a single listing by ID
  * Public endpoint (no auth required)
  */
-router.get("/:id", ListingController.getListingById);
+router.get("/:id", optionalAuth, ListingController.getListingById);
 
 /*
  * POST /api/listings

@@ -1,9 +1,7 @@
-import { prisma } from "../../config/prisma"; 
+import { prisma } from "../../config/prisma";
 import httpStatus from "http-status";
 import { AppError } from "../../errorHelpers/AppError";
 import { IWishlistItem } from "./wishlist.interface";
-
-// const prisma = new PrismaClient();
 
 export class WishlistService {
   async addToWishlist(

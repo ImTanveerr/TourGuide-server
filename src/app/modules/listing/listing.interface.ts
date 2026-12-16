@@ -49,7 +49,6 @@ export interface IListingResponse {
   guide?: {
     id: string;
     name: string;
-    email: string;
     profile?: {
       avatarUrl: string | null;
       bio: string | null;

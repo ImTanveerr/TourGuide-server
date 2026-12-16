@@ -21,7 +21,7 @@ export const ListingController = {
 
   getListingById: catchAsync(async (req: Request, res: Response) => {
     const { id } = req.params;
-    const listing = await ListingService.getListingById(id);
+    const listing = await ListingService.getListingById(id, req.user);
 
     sendResponse(res, {
       statusCode: httpStatus.OK,
@@ -32,7 +32,10 @@ export const ListingController = {
   }),
 
   getListings: catchAsync(async (req: Request, res: Response) => {
-    const { listings, meta } = await ListingService.getListings(req.query as Record<string, string>);
+    const { listings, meta } = await ListingService.getListings(
+      req.query as Record<string, string>,
+      req.user
+    );
 
     sendResponse(res, {
       statusCode: httpStatus.OK,
