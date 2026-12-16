@@ -2,7 +2,6 @@ import { Request, Response } from "express";
 import httpStatus from "http-status";
 import { catchAsync } from "../../utils/catchAsync";
 import { sendResponse } from "../../utils/sendResponse";
-import { AppError } from "../../errorHelpers/AppError";
 import { GuideService } from "./guide.service";
 
 const guideService = new GuideService();
@@ -34,21 +33,14 @@ export const getGuideBadges = catchAsync(async (req: Request, res: Response) => 
 export const getPublicGuideProfile = catchAsync(async (req: Request, res: Response) => {
   const { id } = req.params;
 
-  try {
-    const profile = await guideService.getPublicGuideProfile(id);
+  const profile = await guideService.getPublicGuideProfile(id);
 
-    sendResponse(res, {
-      statusCode: httpStatus.OK,
-      success: true,
-      message: "Guide profile retrieved successfully",
-      data: { guide: profile },
-    });
-  } catch (error: any) {
-    if (error.message === "Guide not found") {
-      throw new AppError(httpStatus.NOT_FOUND, "Guide not found");
-    }
-    throw error;
-  }
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: "Guide profile retrieved successfully",
+    data: { guide: profile },
+  });
 });
 
 export const getGuides = catchAsync(async (req: Request, res: Response) => {

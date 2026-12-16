@@ -18,14 +18,3 @@ export interface IGuideBadge {
   badgeType: string;
   earnedAt: Date;
 }
-
-export interface IGuideStatsResponse {
-  success: boolean;
-  data: IGuideAnalytics;
-}
-
-export interface IGuideBadgesResponse {
-  success: boolean;
-  data: IGuideBadge[];
-}
-
