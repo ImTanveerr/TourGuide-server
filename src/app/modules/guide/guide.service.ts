@@ -1,78 +1,132 @@
-import { IGuideAnalytics, IGuideBadge } from "./guide.interface";
+import { BadgeType, Prisma } from "@prisma/client";
+import httpStatus from "http-status";
+
 import { prisma } from "../../config/prisma";
+import { AppError } from "../../errorHelpers/AppError";
 import { QueryBuilder } from "../../utils/QueryBuilder";
-import { excludeField } from "../../constants";
+import { IGuideAnalytics, IGuideBadge } from "./guide.interface";
+import { fromCents } from "../../utils/money";
+
+type RatingSummary = { averageRating: number; totalReviews: number };
+
+const roundRating = (value: number | null | undefined) =>
+  Math.round((value ?? 0) * 10) / 10;
+
+/**
+ * Average rating and review count per guide, for many guides in ONE query.
+ * (Reviews are linked to bookings, and bookings carry the guideId.)
+ */
+async function getRatingsByGuide(
+  guideIds: string[]
+): Promise<Map<string, RatingSummary>> {
+  if (guideIds.length === 0) return new Map();
+
+  const rows = await prisma.$queryRaw<
+    { guideId: string; avg: number | null; count: number }[]
+  >(Prisma.sql`
+    SELECT b."guideId" AS "guideId",
+           AVG(r."rating")::float AS "avg",
+           COUNT(*)::int AS "count"
+    FROM "Review" r
+    JOIN "Booking" b ON b."id" = r."bookingId"
+    WHERE b."guideId" IN (${Prisma.join(guideIds)})
+    GROUP BY b."guideId"
+  `);
+
+  return new Map(
+    rows.map((row) => [
+      row.guideId,
+      { averageRating: roundRating(row.avg), totalReviews: row.count },
+    ])
+  );
+}
+
+/** Only approved, active guides are visible to the public. */
+const publicGuideWhere: Prisma.UserWhereInput = {
+  role: "GUIDE",
+  isApproved: true,
+  isBanned: false,
+};
+
+const activeListingWhere: Prisma.ListingWhereInput = {
+  status: "ACTIVE",
+  deletedAt: null,
+};
 
 export class GuideService {
+  /**
+   * Dashboard numbers for one guide.
+   * Previously this loaded every booking (with payment and review) into memory
+   * and counted in JavaScript; now the database does the counting.
+   */
   async getGuideAnalytics(guideId: string): Promise<IGuideAnalytics> {
     const now = new Date();
+    const sixMonthsStart = new Date(now.getFullYear(), now.getMonth() - 5, 1);
+    const nextMonthStart = new Date(now.getFullYear(), now.getMonth() + 1, 1);
 
-    // Get all bookings for this guide
-    const bookings = await prisma.booking.findMany({
-      where: { guideId },
-      include: {
-        payment: true,
-        review: true,
-      },
-    });
+    const [byStatus, upcomingBookings, revenue, ratings, monthlyRows] =
+      await Promise.all([
+        prisma.booking.groupBy({
+          by: ["status"],
+          where: { guideId },
+          _count: { _all: true },
+        }),
+        prisma.booking.count({
+          where: { guideId, status: { in: ["ACCEPTED", "PAID"] }, date: { gte: now } },
+        }),
+        prisma.payment.aggregate({
+          where: { status: "SUCCEEDED", booking: { guideId } },
+          _sum: { amountCents: true },
+        }),
+        getRatingsByGuide([guideId]),
+        prisma.$queryRaw<{ month: Date; revenue: number; bookings: number }[]>(
+          Prisma.sql`
+            SELECT date_trunc('month', b."date") AS "month",
+                   (SUM(p."amountCents") / 100.0)::float AS "revenue",
+                   COUNT(*)::int AS "bookings"
+            FROM "Booking" b
+            JOIN "Payment" p ON p."bookingId" = b."id"
+            WHERE b."guideId" = ${guideId}
+              AND p."status" = 'SUCCEEDED'
+              AND b."date" >= ${sixMonthsStart}
+              AND b."date" < ${nextMonthStart}
+            GROUP BY 1
+          `
+        ),
+      ]);
 
-    // Calculate stats
-    const totalBookings = bookings.length;
-    const completedBookings = bookings.filter(
-      (b) => b.status === "COMPLETED"
-    ).length;
-    const pendingBookings = bookings.filter((b) => b.status === "PENDING").length;
-    const upcomingBookings = bookings.filter(
-      (b) => (b.status === "ACCEPTED" || b.status === "PAID") && b.date >= now
-    ).length;
+    const countFor = (status: string) =>
+      byStatus.find((row) => row.status === status)?._count._all ?? 0;
+    const totalBookings = byStatus.reduce((sum, row) => sum + row._count._all, 0);
 
-    // Calculate revenue from successful payments
-    const successfulPayments = bookings
-      .filter((b) => b.payment?.status === "SUCCEEDED")
-      .map((b) => b.payment!.amount);
-
-    const totalRevenue = successfulPayments.reduce((sum, amount) => sum + amount, 0);
-
-    // Calculate average rating
-    const reviews = bookings.filter((b) => b.review).map((b) => b.review!.rating);
-    const averageRating =
-      reviews.length > 0
-        ? reviews.reduce((sum, rating) => sum + rating, 0) / reviews.length
-        : 0;
-
-    // Monthly revenue (last 6 months)
-    const monthlyRevenue: Array<{ month: string; revenue: number; bookings: number }> = [];
+    // Fill in all six months, including months with no revenue.
+    const monthKey = (d: Date) => `${d.getUTCFullYear()}-${d.getUTCMonth()}`;
+    const rowsByMonth = new Map(monthlyRows.map((row) => [monthKey(new Date(row.month)), row]));
+    const monthlyRevenue: IGuideAnalytics["monthlyRevenue"] = [];
     for (let i = 5; i >= 0; i--) {
-      const monthDate = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      const monthEnd = new Date(now.getFullYear(), now.getMonth() - i + 1, 0);
-
-      const monthBookings = bookings.filter(
-        (b) =>
-          b.date >= monthDate &&
-          b.date <= monthEnd &&
-          b.payment?.status === "SUCCEEDED"
-      );
-
-      const monthRevenue = monthBookings.reduce(
-        (sum, b) => sum + (b.payment?.amount || 0),
-        0
-      );
-
+      const monthDate = new Date(Date.UTC(now.getFullYear(), now.getMonth() - i, 1));
+      const row = rowsByMonth.get(monthKey(monthDate));
       monthlyRevenue.push({
-        month: monthDate.toLocaleDateString("en-US", { month: "short", year: "numeric" }),
-        revenue: monthRevenue,
-        bookings: monthBookings.length,
+        month: monthDate.toLocaleDateString("en-US", {
+          month: "short",
+          year: "numeric",
+          timeZone: "UTC",
+        }),
+        revenue: row?.revenue ?? 0,
+        bookings: row?.bookings ?? 0,
       });
     }
 
+    const rating = ratings.get(guideId);
+
     return {
       totalBookings,
-      totalRevenue,
-      averageRating: Math.round(averageRating * 10) / 10,
-      totalReviews: reviews.length,
+      totalRevenue: fromCents(revenue._sum?.amountCents ?? 0),
+      averageRating: rating?.averageRating ?? 0,
+      totalReviews: rating?.totalReviews ?? 0,
       upcomingBookings,
-      completedBookings,
-      pendingBookings,
+      completedBookings: countFor("COMPLETED"),
+      pendingBookings: countFor("PENDING"),
       monthlyRevenue,
     };
   }
@@ -90,110 +144,60 @@ export class GuideService {
     }));
   }
 
-  async assignBadge(userId: string, badgeType: string): Promise<void> {
-    // Check if badge already exists
-    const existing = await prisma.userBadge.findUnique({
-      where: {
-        userId_badgeType: {
-          userId,
-          badgeType: badgeType as any,
-        },
-      },
+  async assignBadge(userId: string, badgeType: BadgeType): Promise<void> {
+    // Idempotent: the (userId, badgeType) pair is unique.
+    await prisma.userBadge.upsert({
+      where: { userId_badgeType: { userId, badgeType } },
+      create: { userId, badgeType },
+      update: {},
     });
-
-    if (!existing) {
-      await prisma.userBadge.create({
-        data: {
-          userId,
-          badgeType: badgeType as any,
-        },
-      });
-    }
   }
 
   async checkAndAssignBadges(guideId: string): Promise<void> {
     const analytics = await this.getGuideAnalytics(guideId);
 
-    // Assign badges based on criteria
     if (analytics.totalBookings >= 50 && analytics.averageRating >= 4.5) {
       await this.assignBadge(guideId, "SUPER_GUIDE");
     }
-
     if (analytics.totalBookings < 10) {
       await this.assignBadge(guideId, "NEWCOMER");
     }
-
     if (analytics.averageRating >= 4.8 && analytics.totalReviews >= 20) {
       await this.assignBadge(guideId, "TOP_RATED");
     }
-
     if (analytics.totalBookings >= 100) {
       await this.assignBadge(guideId, "POPULAR");
     }
   }
 
   async getPublicGuideProfile(guideId: string) {
-    const guide = await prisma.user.findUnique({
-      where: { id: guideId, role: "GUIDE" },
+    const guide = await prisma.user.findFirst({
+      where: { id: guideId, ...publicGuideWhere },
       include: {
         profile: true,
         guideProfile: true,
         listings: {
-          where: {
-            status: "ACTIVE",
-            deletedAt: null,
-          },
+          where: activeListingWhere,
           include: {
-            images: {
-              orderBy: { order: "asc" },
-              take: 1,
-            },
-            reviews: {
-              take: 5,
-              orderBy: { createdAt: "desc" },
-              include: {
-                tourist: {
-                  include: {
-                    profile: true,
-                  },
-                },
-              },
-            },
+            images: { orderBy: { order: "asc" }, take: 1 },
           },
           orderBy: { createdAt: "desc" },
           take: 10,
         },
-        bookingsAsGuide: {
-          where: {
-            status: "COMPLETED",
-          },
-          include: {
-            review: true,
+        _count: {
+          select: {
+            bookingsAsGuide: true,
+            listings: { where: activeListingWhere },
           },
         },
       },
     });
 
     if (!guide) {
-      throw new Error("Guide not found");
+      throw new AppError(httpStatus.NOT_FOUND, "Guide not found");
     }
 
-    // Calculate average rating from reviews
-    const reviews = guide.bookingsAsGuide
-      .filter((b) => b.review)
-      .map((b) => b.review!.rating);
-    const averageRating =
-      reviews.length > 0
-        ? reviews.reduce((sum, rating) => sum + rating, 0) / reviews.length
-        : 0;
-
-    // Count total reviews
-    const totalReviews = reviews.length;
-
-    // Get total bookings count
-    const totalBookings = await prisma.booking.count({
-      where: { guideId },
-    });
+    const rating = (await getRatingsByGuide([guide.id])).get(guide.id);
 
     return {
       id: guide.id,
@@ -214,119 +218,83 @@ export class GuideService {
         image: listing.images[0]?.url || null,
       })),
       stats: {
-        averageRating: Math.round(averageRating * 10) / 10,
-        totalReviews,
-        totalBookings,
-        totalListings: guide.listings.length,
+        averageRating: rating?.averageRating ?? 0,
+        totalReviews: rating?.totalReviews ?? 0,
+        totalBookings: guide._count.bookingsAsGuide,
+        totalListings: guide._count.listings,
       },
     };
   }
 
+  /**
+   * Public guide directory.
+   * Runs a fixed number of queries per page (guides + count + one ratings
+   * query) instead of one extra query per guide.
+   */
   async getGuides(query: Record<string, string>) {
-    const baseFilter: any = {
-      role: "GUIDE",
-      isApproved: true,
-      isBanned: false,
-    };
-
-    // Filter query to only include valid User model fields
-    // Valid User fields that can be filtered: id, name, email, role
-    // Note: isApproved and isBanned are set in baseFilter and shouldn't be overridden
-    const validUserFields = ["id", "name", "email", "role"];
-    const filteredQuery: Record<string, string> = {};
-    
-    // Include both valid User fields AND reserved fields
-    // Reserved fields (page, limit, search, etc.) are needed by QueryBuilder for pagination/search
-    // Valid User fields can be used as filters
-    for (const [key, value] of Object.entries(query)) {
-      if (validUserFields.includes(key) || excludeField.includes(key)) {
-        filteredQuery[key] = value;
-      }
-    }
-
-    try {
-      // Use QueryBuilder for consistent query handling
-      // Pass filteredQuery which only contains valid User fields + reserved fields
-      const queryBuilder = new QueryBuilder(prisma.user, filteredQuery)
-        .filter(baseFilter)
-        .search(["name", "email"])
-        .sort({ createdAt: "desc" })
-        .paginate()
-        .includeRelations({
-          profile: true,
-          guideProfile: true,
-          listings: {
-            where: {
-              status: "ACTIVE",
-              deletedAt: null,
-            },
-            include: {
-              images: {
-                orderBy: { order: "asc" },
-                take: 1,
-              },
-            },
-            take: 3,
+    const queryBuilder = new QueryBuilder<Prisma.UserWhereInput>(prisma.user, query, {
+      // Only these query params may be used as filters on the public endpoint.
+      allowedFilters: ["id", "name"],
+    })
+      .filter(publicGuideWhere)
+      .search(["name"])
+      .sort({ createdAt: "desc" })
+      .paginate()
+      .includeRelations({
+        profile: true,
+        guideProfile: true,
+        listings: {
+          where: activeListingWhere,
+          include: { images: { orderBy: { order: "asc" }, take: 1 } },
+          take: 3,
+        },
+        _count: {
+          select: {
+            bookingsAsGuide: true,
+            listings: { where: activeListingWhere },
           },
-          bookingsAsGuide: {
-            where: {
-              status: "COMPLETED",
-            },
-            include: {
-              review: true,
-            },
-          },
-        });
+        },
+      });
 
-      const [users, meta] = await Promise.all([
-        queryBuilder.build(),
-        queryBuilder.getMeta(),
-      ]);
-
-      // Calculate stats for each guide
-      const guides = await Promise.all(
-        users.map(async (guide: any) => {
-          const reviews = guide.bookingsAsGuide
-            .filter((b: any) => b.review)
-            .map((b: any) => b.review.rating);
-          const averageRating =
-            reviews.length > 0
-              ? reviews.reduce((sum: number, rating: number) => sum + rating, 0) / reviews.length
-              : 0;
-
-          const totalBookings = await prisma.booking.count({
-            where: { guideId: guide.id },
-          });
-
-          return {
-            id: guide.id,
-            name: guide.name,
-            profile: guide.profile,
-            guideProfile: guide.guideProfile,
-            listings: guide.listings.map((listing: any) => ({
-              id: listing.id,
-              title: listing.title,
-              city: listing.city,
-              country: listing.country,
-              image: listing.images[0]?.url || null,
-            })),
-            stats: {
-              averageRating: Math.round(averageRating * 10) / 10,
-              totalReviews: reviews.length,
-              totalBookings,
-              totalListings: guide.listings.length,
-            },
-          };
-        })
-      );
-
-      return {
-        guides,
-        meta,
+    type GuideRow = Prisma.UserGetPayload<{
+      include: {
+        profile: true;
+        guideProfile: true;
+        listings: { include: { images: true } };
+        _count: { select: { bookingsAsGuide: true; listings: true } };
       };
-    } catch (error: any) {
-      console.error("[GuideService.getGuides] Error:", error);
-      throw error;
-    }
+    }>;
+
+    const [users, meta] = await Promise.all([
+      queryBuilder.build<GuideRow>(),
+      queryBuilder.getMeta(),
+    ]);
+
+    const ratings = await getRatingsByGuide(users.map((user) => user.id));
+
+    const guides = users.map((guide) => {
+      const rating = ratings.get(guide.id);
+      return {
+        id: guide.id,
+        name: guide.name,
+        profile: guide.profile,
+        guideProfile: guide.guideProfile,
+        listings: guide.listings.map((listing) => ({
+          id: listing.id,
+          title: listing.title,
+          city: listing.city,
+          country: listing.country,
+          image: listing.images[0]?.url || null,
+        })),
+        stats: {
+          averageRating: rating?.averageRating ?? 0,
+          totalReviews: rating?.totalReviews ?? 0,
+          totalBookings: guide._count.bookingsAsGuide,
+          totalListings: guide._count.listings,
+        },
+      };
+    });
+
+    return { guides, meta };
   }
 }
