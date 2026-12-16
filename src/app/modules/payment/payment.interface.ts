@@ -5,10 +5,6 @@ export enum PaymentStatus {
   REFUNDED = "REFUNDED",
 }
 
-export interface ICreatePaymentPayload {
-  bookingId: string;
-}
-
 export interface IPaymentResponse {
   id: string;
   bookingId: string;
