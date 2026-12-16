@@ -1,5 +1,6 @@
+import { Prisma } from "@prisma/client";
 import httpStatus from "http-status";
-import { prisma } from "../../config/prisma";
+import { prisma, TxClient } from "../../config/prisma";
 import { AppError } from "../../errorHelpers/AppError";
 import { QueryBuilder } from "../../utils/QueryBuilder";
 import { NotificationType } from "../notification/notification.interface";
@@ -10,8 +11,63 @@ import {
   ICreateBookingPayload,
   IUpdateBookingStatusPayload,
 } from "./booking.interface";
+import { BookingRecord } from "../../interfaces/prisma.types";
+import { fromCents } from "../../utils/money";
 
 const PLATFORM_FEE_PERCENTAGE = 0.1; // 10% platform fee
+
+type Tx = TxClient;
+
+/**
+ * Serializes concurrent work on the same key until the transaction ends
+ * (Postgres transaction-level advisory lock). Two requests for the same key
+ * run one after the other, so check-then-write logic cannot race.
+ */
+const lockKey = (tx: Tx, key: string) =>
+  tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${key}))`;
+
+/**
+ * Throws 409 if the guide already has a confirmed (ACCEPTED or PAID) booking
+ * whose time overlaps [start, start + durationHours).
+ */
+const assertGuideIsFree = async (
+  tx: Tx,
+  guideId: string,
+  start: Date,
+  durationHours: number,
+  excludeBookingId?: string
+) => {
+  const end = new Date(start.getTime() + durationHours * 3_600_000);
+  const clash = await tx.$queryRaw<{ id: string }[]>`
+    SELECT b."id"
+    FROM "Booking" b
+    JOIN "Listing" l ON l."id" = b."listingId"
+    WHERE b."guideId" = ${guideId}
+      AND b."status" IN ('ACCEPTED', 'PAID')
+      AND b."id" <> ${excludeBookingId ?? ""}
+      AND b."date" < ${end}
+      AND b."date" + make_interval(hours => l."duration") > ${start}
+    LIMIT 1
+  `;
+  if (clash.length > 0) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      "The guide already has a confirmed tour at this time"
+    );
+  }
+};
+
+const bookingResponseInclude = {
+  listing: {
+    include: {
+      images: { orderBy: { order: "asc" as const }, take: 1 },
+    },
+  },
+  tourist: { include: { profile: true } },
+  guide: { include: { profile: true } },
+  payment: true,
+  review: true,
+} satisfies Prisma.BookingInclude;
 
 export const BookingService = {
   async createBooking(
@@ -68,66 +124,53 @@ export const BookingService = {
       );
     }
 
-    // Calculate total price
-    const basePrice =
+    // Calculate the total in whole cents, so the fee and total are exact
+    const basePriceCents =
       listing.feeType === "PER_PERSON"
-        ? listing.tourFee * payload.groupSize
-        : listing.tourFee;
-    const platformFee = basePrice * PLATFORM_FEE_PERCENTAGE;
-    const totalPrice = basePrice + platformFee;
+        ? listing.tourFeeCents * payload.groupSize
+        : listing.tourFeeCents;
+    const platformFeeCents = Math.round(basePriceCents * PLATFORM_FEE_PERCENTAGE);
+    const totalPriceCents = basePriceCents + platformFeeCents;
 
-    // Check for duplicate booking (same listing, same date, same tourist)
-    const existingBooking = await prisma.booking.findFirst({
-      where: {
-        listingId: payload.listingId,
-        touristId,
-        date: bookingDate,
-        status: {
-          in: ["PENDING", "ACCEPTED", "PAID"],
-        },
-      },
-    });
+    // Check-then-create runs under a lock so a double click (or two tabs)
+    // cannot create two identical bookings.
+    const booking = await prisma.$transaction(async (tx) => {
+      await lockKey(tx, `booking:${touristId}:${payload.listingId}`);
 
-    if (existingBooking) {
-      throw new AppError(
-        httpStatus.CONFLICT,
-        "You already have a pending or confirmed booking for this date"
-      );
-    }
+      const existingBooking = await tx.booking.findFirst({
+        where: {
+          listingId: payload.listingId,
+          touristId,
+          date: bookingDate,
+          status: { in: ["PENDING", "ACCEPTED", "PAID"] },
+        },
+        select: { id: true },
+      });
 
-    // Create booking
-    const booking = await prisma.booking.create({
-      data: {
-        listingId: payload.listingId,
-        touristId,
-        guideId: listing.guideId,
-        date: bookingDate,
-        groupSize: payload.groupSize,
-        totalPrice,
-        platformFee,
-        note: payload.note,
-        status: "PENDING",
-      },
-      include: {
-        listing: {
-          include: {
-            images: {
-              orderBy: { order: "asc" },
-              take: 1,
-            },
-          },
+      if (existingBooking) {
+        throw new AppError(
+          httpStatus.CONFLICT,
+          "You already have a pending or confirmed booking for this date"
+        );
+      }
+
+      // Don't accept requests for a time the guide is already confirmed for.
+      await assertGuideIsFree(tx, listing.guideId, bookingDate, listing.duration);
+
+      return tx.booking.create({
+        data: {
+          listingId: payload.listingId,
+          touristId,
+          guideId: listing.guideId,
+          date: bookingDate,
+          groupSize: payload.groupSize,
+          totalPriceCents,
+          platformFeeCents,
+          note: payload.note,
+          status: "PENDING",
         },
-        tourist: {
-          include: {
-            profile: true,
-          },
-        },
-        guide: {
-          include: {
-            profile: true,
-          },
-        },
-      },
+        include: bookingResponseInclude,
+      });
     });
 
     // Send notification to guide
@@ -155,7 +198,7 @@ export const BookingService = {
     meta: { page: number; limit: number; totalPage: number; total: number };
   }> {
     // Build base filter based on role
-    const baseFilter: any = {};
+    const baseFilter: Prisma.BookingWhereInput = {};
     if (userRole === "TOURIST") {
       baseFilter.touristId = userId;
     } else if (userRole === "GUIDE") {
@@ -190,12 +233,12 @@ export const BookingService = {
     } else {
       // Only apply status filter if not using upcoming/past
       if (query.status) {
-        baseFilter.status = query.status;
+        baseFilter.status = query.status as Prisma.BookingWhereInput["status"];
       }
     }
 
     // Use QueryBuilder for consistent query handling
-    const queryBuilder = new QueryBuilder(prisma.booking, query)
+    const queryBuilder = new QueryBuilder<Prisma.BookingWhereInput>(prisma.booking, query)
       .filter(baseFilter)
       .sort({ createdAt: "desc" })
       .paginate()
@@ -223,7 +266,7 @@ export const BookingService = {
       });
 
     const [bookings, meta] = await Promise.all([
-      queryBuilder.build(),
+      queryBuilder.build<BookingRecord>(),
       queryBuilder.getMeta(),
     ]);
 
@@ -321,11 +364,11 @@ export const BookingService = {
     }
 
     // Validate status transitions
-    const validTransitions: Record<string, Record<string, string[]> | {}> = {
+    const validTransitions: Record<string, Record<string, string[]>> = {
       GUIDE: {
         PENDING: ["ACCEPTED", "DECLINED"],
         ACCEPTED: ["CANCELLED"],
-        PAID: ["CANCELLED"],
+        PAID: ["CANCELLED", "COMPLETED"],
       },
       TOURIST: {
         PENDING: ["CANCELLED"],
@@ -336,21 +379,25 @@ export const BookingService = {
       },
     };
 
-    const roleTransitions = validTransitions[userRole] as Record<
-      string,
-      string[]
-    >;
-    if (
-      roleTransitions &&
-      Object.keys(roleTransitions).length > 0 &&
-      roleTransitions[booking.status]
-    ) {
-      if (!roleTransitions[booking.status].includes(payload.status)) {
+    // Admins may set any status. Everyone else may only make the transitions
+    // listed for their role; a status with no entry allows no change at all
+    // (previously an unlisted status skipped this check entirely).
+    if (userRole !== "ADMIN") {
+      const allowed = validTransitions[userRole]?.[booking.status] ?? [];
+      if (!allowed.includes(payload.status)) {
         throw new AppError(
           httpStatus.BAD_REQUEST,
           `Invalid status transition from ${booking.status} to ${payload.status}`
         );
       }
+    }
+
+    // A tour can only be marked completed once it has taken place.
+    if (payload.status === "COMPLETED" && userRole !== "ADMIN" && booking.date > new Date()) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        "A tour can only be marked completed after its date"
+      );
     }
 
     // Special handling for cancellations
@@ -367,40 +414,47 @@ export const BookingService = {
       }
     }
 
-    // Update booking
-    const updated = await prisma.booking.update({
-      where: { id: bookingId },
-      data: {
-        status: payload.status,
-        cancelledAt:
-          payload.status === "CANCELLED" ? new Date() : booking.cancelledAt,
-        cancelReason:
-          payload.status === "CANCELLED"
-            ? payload.reason || booking.cancelReason
-            : booking.cancelReason,
-      },
-      include: {
-        listing: {
-          include: {
-            images: {
-              orderBy: { order: "asc" },
-              take: 1,
-            },
-          },
+    // Apply the change in a transaction:
+    // - Accepting takes a per-guide lock and re-checks for clashes, so a guide
+    //   can't accept two overlapping tours from two browser tabs at once.
+    // - The update only applies if the status is still what we validated
+    //   against; if someone else changed it first, the request fails with 409.
+    const updated = await prisma.$transaction(async (tx) => {
+      if (payload.status === "ACCEPTED") {
+        await lockKey(tx, `guide:${booking.guideId}`);
+        await assertGuideIsFree(
+          tx,
+          booking.guideId,
+          booking.date,
+          booking.listing.duration,
+          booking.id
+        );
+      }
+
+      const { count } = await tx.booking.updateMany({
+        where: { id: bookingId, status: booking.status },
+        data: {
+          status: payload.status,
+          cancelledAt:
+            payload.status === "CANCELLED" ? new Date() : booking.cancelledAt,
+          cancelReason:
+            payload.status === "CANCELLED"
+              ? payload.reason || booking.cancelReason
+              : booking.cancelReason,
         },
-        tourist: {
-          include: {
-            profile: true,
-          },
-        },
-        guide: {
-          include: {
-            profile: true,
-          },
-        },
-        payment: true,
-        review: true,
-      },
+      });
+
+      if (count === 0) {
+        throw new AppError(
+          httpStatus.CONFLICT,
+          "This booking was just changed by someone else. Please refresh and try again."
+        );
+      }
+
+      return tx.booking.findUniqueOrThrow({
+        where: { id: bookingId },
+        include: bookingResponseInclude,
+      });
     });
 
     // Send notifications based on status change
@@ -442,7 +496,7 @@ export const BookingService = {
   },
 
   // Helper method to map Prisma booking to response format
-  mapBookingToResponse(booking: any): IBookingResponse {
+  mapBookingToResponse(booking: BookingRecord): IBookingResponse {
     return {
       id: booking.id,
       listingId: booking.listingId,
@@ -450,8 +504,8 @@ export const BookingService = {
       guideId: booking.guideId,
       date: booking.date,
       groupSize: booking.groupSize,
-      totalPrice: booking.totalPrice,
-      platformFee: booking.platformFee,
+      totalPrice: fromCents(booking.totalPriceCents),
+      platformFee: fromCents(booking.platformFeeCents),
       note: booking.note,
       status: booking.status as BookingStatus,
       cancelledAt: booking.cancelledAt,
@@ -464,7 +518,7 @@ export const BookingService = {
             title: booking.listing.title,
             city: booking.listing.city,
             country: booking.listing.country,
-            images: booking.listing.images.map((img: any) => ({
+            images: booking.listing.images.map((img) => ({
               url: img.url,
               order: img.order,
             })),
@@ -497,7 +551,7 @@ export const BookingService = {
       payment: booking.payment
         ? {
             id: booking.payment.id,
-            amount: booking.payment.amount,
+            amount: fromCents(booking.payment.amountCents),
             currency: booking.payment.currency,
             status: booking.payment.status,
             paidAt: booking.payment.paidAt,
