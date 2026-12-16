@@ -1,200 +1,207 @@
 import { excludeField } from "../constants";
+import { toCents } from "./money";
 
-type WhereInput = any; // Prisma where input type
-type OrderByInput = any; // Prisma orderBy input type
+/**
+ * Builds a paginated Prisma findMany/count pair from URL query parameters.
+ *
+ * Security rules:
+ * - The service's own filters (passed to filter()) ALWAYS win over URL
+ *   parameters. Previously a URL like /bookings/me?touristId=<other user>
+ *   replaced the "only my bookings" filter and leaked other users' data.
+ * - Sensitive columns can never be filtered or sorted on.
+ * - Public endpoints can restrict filters to an allow-list.
+ * - Page size is capped so one request cannot dump a whole table.
+ */
 
-export class QueryBuilder {
-  private where: WhereInput = {};
-  private orderBy: OrderByInput = {};
-  private skip: number = 0;
-  private take: number = 10;
-  private select: any = undefined;
-  private include: any = undefined;
-  private readonly query: Record<string, string>;
-  private readonly model: {
-    findMany: (args?: any) => Promise<any[]>;
-    count: (args?: any) => Promise<number>;
-  };
+/** Any Prisma model delegate (prisma.user, prisma.listing, ...). */
+type ModelDelegate = {
+  // Prisma delegates have model-specific argument types; this class only
+  // passes through arguments it built itself, so the parameter is untyped.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  findMany: (args: any) => Promise<unknown[]>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  count: (args: any) => PromiseLike<unknown>;
+};
+
+type Where = Record<string, unknown>;
+
+export type QueryBuilderOptions = {
+  /** If set, only these query params may be used as filters. */
+  allowedFilters?: string[];
+  /** Default page size (default 10). */
+  defaultLimit?: number;
+  /** Maximum page size (default 100). */
+  maxLimit?: number;
+};
+
+const BLOCKED_FIELDS = new Set(["password", "codeHash", "tokenHash"]);
+const SAFE_FIELD = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const BOOLEAN_FIELDS = new Set([
+  "isActive",
+  "isRecurring",
+  "isApproved",
+  "isBanned",
+  "isEmailVerified",
+]);
+
+export type PaginationMeta = {
+  page: number;
+  limit: number;
+  total: number;
+  totalPage: number;
+};
+
+export class QueryBuilder<TWhere extends object = Where> {
+  private where: Where = {};
+  private orderBy: Record<string, "asc" | "desc"> = {};
+  private skip = 0;
+  private take: number;
+  private include: Record<string, unknown> | undefined = undefined;
+  private readonly page: number;
+  private readonly limit: number;
 
   constructor(
-    model: {
-      findMany: (args?: any) => Promise<any[]>;
-      count: (args?: any) => Promise<number>;
-    },
-    query: Record<string, string>
+    private readonly model: ModelDelegate,
+    private readonly query: Record<string, string>,
+    private readonly options: QueryBuilderOptions = {}
   ) {
-    this.model = model;
-    this.query = query;
+    const maxLimit = options.maxLimit ?? 100;
+    const defaultLimit = options.defaultLimit ?? 10;
+
+    const page = Math.floor(Number(query.page));
+    const limit = Math.floor(Number(query.limit));
+    this.page = Number.isFinite(page) && page >= 1 ? page : 1;
+    this.limit =
+      Number.isFinite(limit) && limit >= 1 ? Math.min(limit, maxLimit) : defaultLimit;
+    this.take = this.limit;
+  }
+
+  private isFilterable(key: string): boolean {
+    if (excludeField.includes(key) || BLOCKED_FIELDS.has(key)) return false;
+    if (!SAFE_FIELD.test(key)) return false;
+    if (this.options.allowedFilters) {
+      return this.options.allowedFilters.includes(key);
+    }
+    return true;
   }
 
   /**
-   * Apply filters from query parameters
-   * Excludes reserved fields like page, limit, search, sort, etc.
+   * Applies filters from query parameters, then the service's own filters on
+   * top, so the service's filters can never be overridden from the URL.
    */
-  filter(defaultFilters?: WhereInput): this {
-    const filter: any = { ...defaultFilters };
+  filter(serviceFilters?: TWhere): this {
+    const fromQuery: Where = {};
 
-    // Copy all query params except reserved fields
     for (const [key, value] of Object.entries(this.query)) {
-      if (!excludeField.includes(key) && value !== undefined && value !== null && value !== "") {
-        // Handle special filter cases
-        if (key === "minPrice" || key === "maxPrice") {
-          // Price range filtering
-          if (!filter.tourFee) filter.tourFee = {};
-          if (key === "minPrice") {
-            filter.tourFee.gte = Number(value);
-          } else {
-            filter.tourFee.lte = Number(value);
-          }
-        } else if (key === "language") {
-          // Array contains filter
-          filter.languages = { has: value };
-        } else if (key === "city" || key === "country") {
-          // Text search with case-insensitive
-          filter[key] = {
-            contains: value,
-            mode: "insensitive",
-          };
-        } else if (key === "isActive" || key === "isRecurring" || key === "isApproved" || key === "isBanned" || key === "isEmailVerified") {
-          // Boolean fields - convert string to boolean
-          filter[key] = value === "true";
-        } else {
-          // Direct field filter
-          filter[key] = value;
+      if (value === undefined || value === null || value === "") continue;
+      if (typeof value !== "string" || !this.isFilterable(key)) continue;
+
+      if (key === "minPrice" || key === "maxPrice") {
+        // Prices arrive in dollars; the column holds cents
+        const range = (fromQuery.tourFeeCents as Record<string, number>) ?? {};
+        const amount = Number(value);
+        if (Number.isFinite(amount)) {
+          range[key === "minPrice" ? "gte" : "lte"] = toCents(amount);
+          fromQuery.tourFeeCents = range;
         }
+      } else if (key === "language") {
+        fromQuery.languages = { has: value };
+      } else if (key === "city" || key === "country") {
+        fromQuery[key] = { contains: value, mode: "insensitive" };
+      } else if (BOOLEAN_FIELDS.has(key)) {
+        fromQuery[key] = value === "true";
+      } else {
+        fromQuery[key] = value;
       }
     }
 
-    this.where = { ...this.where, ...filter };
+    this.where = { ...this.where, ...fromQuery, ...(serviceFilters as Where) };
     return this;
   }
 
-  /**
-   * Apply search across multiple fields
-   */
+  /** Case-insensitive search across the given fields (?search= or ?searchTerm=). */
   search(searchableFields: string[]): this {
     const searchTerm = this.query.search || this.query.searchTerm || "";
     if (searchTerm) {
-      const searchConditions = searchableFields.map((field) => ({
-        [field]: { contains: searchTerm, mode: "insensitive" as const },
+      const conditions = searchableFields.map((field) => ({
+        [field]: { contains: searchTerm, mode: "insensitive" },
       }));
-
-      // If there's already an OR condition, merge it
-      if (this.where.OR) {
-        this.where.OR = [...(this.where.OR as any[]), ...searchConditions];
-      } else {
-        this.where.OR = searchConditions;
-      }
+      const existing = Array.isArray(this.where.OR) ? this.where.OR : [];
+      // If the service already set an OR, both must hold.
+      this.where =
+        existing.length > 0
+          ? { ...this.where, AND: [{ OR: existing }, { OR: conditions }], OR: undefined }
+          : { ...this.where, OR: conditions };
     }
     return this;
   }
 
   /**
-   * Apply sorting
-   * Supports sortBy and sortOrder query params, or a single "sort" param
+   * Sorting via ?sortBy=field&sortOrder=asc|desc or ?sort=-field.
+   * Unknown fields are rejected by Prisma and returned as a 400.
    */
-  sort(defaultSort: any = { createdAt: "desc" }): this {
+  sort(defaultSort: Record<string, "asc" | "desc"> = { createdAt: "desc" }): this {
+    // Money is stored in cents: sorting by the dollar name sorts the cents column
+    const fieldMap: Record<string, string> = {
+      price: "tourFeeCents",
+      tourFee: "tourFeeCents",
+      rating: "avgRating",
+    };
+
+    let field: string | undefined;
+    let order: "asc" | "desc" = "desc";
+
     if (this.query.sortBy) {
-      const sortOrder = this.query.sortOrder === "asc" ? "asc" : "desc";
-      const sortField = this.query.sortBy;
-      
-      // Map frontend field names to database fields if needed
-      const fieldMap: Record<string, string> = {
-        price: "tourFee",
-        rating: "avgRating",
-      };
-      
-      const dbField = fieldMap[sortField] || sortField;
-      this.orderBy = { [dbField]: sortOrder };
+      field = this.query.sortBy;
+      order = this.query.sortOrder === "asc" ? "asc" : "desc";
     } else if (this.query.sort) {
-      // Handle single sort param like "-createdAt" or "createdAt"
-      const sort = this.query.sort;
-      const isDesc = sort.startsWith("-");
-      const field = isDesc ? sort.substring(1) : sort;
-      this.orderBy = { [field]: isDesc ? "desc" : "asc" };
+      const isDesc = this.query.sort.startsWith("-");
+      field = isDesc ? this.query.sort.substring(1) : this.query.sort;
+      order = isDesc ? "desc" : "asc";
+    }
+
+    if (field && SAFE_FIELD.test(field) && !BLOCKED_FIELDS.has(field)) {
+      this.orderBy = { [fieldMap[field] ?? field]: order };
     } else {
       this.orderBy = defaultSort;
     }
     return this;
   }
 
-  /**
-   * Apply field selection (projection)
-   */
-  fields(): this {
-    const fields = this.query.fields;
-    if (fields) {
-      const fieldArray = fields.split(",");
-      this.select = fieldArray.reduce((acc, field) => {
-        acc[field.trim()] = true;
-        return acc;
-      }, {} as Record<string, boolean>);
-    }
-    return this;
-  }
-
-  /**
-   * Apply pagination
-   */
   paginate(): this {
-    const page = Number(this.query.page) || 1;
-    const limit = Number(this.query.limit) || 10;
-    this.skip = (page - 1) * limit;
-    this.take = limit;
+    this.skip = (this.page - 1) * this.limit;
+    this.take = this.limit;
     return this;
   }
 
-  /**
-   * Set include relations
-   */
-  includeRelations(include: any): this {
+  includeRelations(include: Record<string, unknown>): this {
     this.include = include;
     return this;
   }
 
-  /**
-   * Build and execute the query
-   */
-  async build(): Promise<any[]> {
-    const args: any = {
+  /** Runs the query. Pass the row type, e.g. build<ListingWithImages>(). */
+  async build<TRow = unknown>(): Promise<TRow[]> {
+    const rows = await this.model.findMany({
       where: this.where,
       orderBy: this.orderBy,
       skip: this.skip,
       take: this.take,
+      ...(this.include ? { include: this.include } : {}),
+    });
+    return rows as TRow[];
+  }
+
+  async getMeta(): Promise<PaginationMeta> {
+    const total = Number(await this.model.count({ where: this.where }));
+    return {
+      page: this.page,
+      limit: this.limit,
+      total,
+      totalPage: Math.ceil(total / this.limit),
     };
-
-    if (this.select) {
-      args.select = this.select;
-    }
-
-    if (this.include) {
-      args.include = this.include;
-    }
-
-    return this.model.findMany(args);
   }
 
-  /**
-   * Get pagination metadata
-   */
-  async getMeta(): Promise<{
-    page: number;
-    limit: number;
-    total: number;
-    totalPage: number;
-  }> {
-    const total = await this.model.count({ where: this.where });
-    const page = Number(this.query.page) || 1;
-    const limit = Number(this.query.limit) || 10;
-    const totalPage = Math.ceil(total / limit);
-
-    return { page, limit, total, totalPage };
-  }
-
-  /**
-   * Get the where clause (useful for debugging or custom queries)
-   */
-  getWhere(): WhereInput {
+  getWhere(): Where {
     return this.where;
   }
 }
