@@ -6,6 +6,7 @@ import {
   ICreateMessagePayload,
   IMessageResponse,
 } from "./message.interface";
+import { MessageRecord } from "../../interfaces/prisma.types";
 
 export const MessageService = {
   async createMessage(
@@ -84,8 +85,10 @@ export const MessageService = {
     // Use QueryBuilder for consistent query handling
     const queryBuilder = new QueryBuilder(prisma.message, { page: "1", limit: "100" })
       .filter({ bookingId })
-      .sort({ createdAt: "asc" }) // Oldest first for chat
-      .paginate() // Get all messages (or use pagination if needed)
+      // Newest 100 first, then reversed below: sorting oldest-first would
+      // return the *first* 100 messages and hide every newer one.
+      .sort({ createdAt: "desc" })
+      .paginate()
       .includeRelations({
         fromUser: {
           include: {
@@ -100,12 +103,13 @@ export const MessageService = {
       });
 
     const [messages, meta] = await Promise.all([
-      queryBuilder.build(),
+      queryBuilder.build<MessageRecord>(),
       queryBuilder.getMeta(),
     ]);
 
     return {
-      messages: messages.map((message) => this.mapMessageToResponse(message)),
+      // Chronological order for the chat window
+      messages: messages.reverse().map((message) => this.mapMessageToResponse(message)),
       meta,
     };
   },
@@ -145,7 +149,7 @@ export const MessageService = {
   },
 
   // Helper method to map Prisma message to response format
-  mapMessageToResponse(message: any): IMessageResponse {
+  mapMessageToResponse(message: MessageRecord): IMessageResponse {
     return {
       id: message.id,
       bookingId: message.bookingId,
