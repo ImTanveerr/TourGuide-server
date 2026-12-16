@@ -7,6 +7,6 @@ const server = http.createServer(app);
 const PORT = config.port;
 
 server.listen(PORT, () => {
-  // eslint-disable-next-line no-console
+   
   console.log(`🚀 TourGuide API listening on port ${PORT}`);
 });

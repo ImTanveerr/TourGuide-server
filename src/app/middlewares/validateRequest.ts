@@ -1,9 +1,9 @@
 import { NextFunction, Request, Response } from "express";
 import httpStatus from "http-status";
-import { ZodError, ZodObject } from "zod";
+import { ZodError, ZodType } from "zod";
 
 export const validateRequest =
-  (schema: ZodObject<any, any>) =>
+  (schema: ZodType) =>
   async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       await schema.parseAsync({

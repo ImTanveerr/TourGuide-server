@@ -37,3 +37,9 @@ yarn-error.log*
 next-env.d.ts
 
 .vercel
+!.env.example
+
+# compiled output of api/index.ts
+api/*.js
+api/*.d.ts
+api/*.map

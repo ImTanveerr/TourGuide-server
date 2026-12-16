@@ -36,11 +36,4 @@ moduleRoutes.forEach((route) => {
   router.use(route.path, route.route);
 });
 
-router.get("/health", (_req, res) => {
-  res.json({
-    success: true,
-    message: "TourGuide API v1 is healthy",
-  });
-});
-
 export default router;

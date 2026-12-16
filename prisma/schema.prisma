@@ -13,28 +13,59 @@ enum UserRole {
 }
 
 model User {
-  id              String        @id @default(cuid())
-  name            String
-  email           String        @unique
-  password        String
-  role            UserRole      @default(TOURIST)
-  isApproved      Boolean       @default(true)
-  isEmailVerified Boolean       @default(false)
-  isBanned        Boolean       @default(false)
-  createdAt       DateTime      @default(now())
-  updatedAt       DateTime      @updatedAt
-  profile         UserProfile?
-  guideProfile    GuideProfile?
-  listings        Listing[]
-  bookingsAsTourist Booking[]   @relation("TouristBookings")
-  bookingsAsGuide Booking[]     @relation("GuideBookings")
-  reviews         Review[]
-  messagesSent    Message[]     @relation("MessageSender")
-  messagesReceived Message[]    @relation("MessageReceiver")
+  id                String             @id @default(cuid())
+  name              String
+  email             String             @unique
+  password          String
+  role              UserRole           @default(TOURIST)
+  isApproved        Boolean            @default(true)
+  isEmailVerified   Boolean            @default(false)
+  isBanned          Boolean            @default(false)
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+  profile           UserProfile?
+  guideProfile      GuideProfile?
+  listings          Listing[]
+  bookingsAsTourist Booking[]          @relation("TouristBookings")
+  bookingsAsGuide   Booking[]          @relation("GuideBookings")
+  reviews           Review[]
+  messagesSent      Message[]          @relation("MessageSender")
+  messagesReceived  Message[]          @relation("MessageReceiver")
   availabilitySlots AvailabilitySlot[]
-  notifications   Notification[]
-  wishlist        Wishlist[]   @relation("UserWishlist")
-  badges          UserBadge[]  @relation("UserBadges")
+  notifications     Notification[]
+  wishlist          Wishlist[]         @relation("UserWishlist")
+  badges            UserBadge[]        @relation("UserBadges")
+  refreshTokens     RefreshToken[]
+}
+
+// One active sign-up verification code per email. The code itself is never
+// stored, only its SHA-256 hash.
+model EmailOtp {
+  email             String   @id
+  codeHash          String
+  expiresAt         DateTime
+  attempts          Int      @default(0) // failed verification attempts for this code
+  resendCount       Int      @default(0) // resends in the current window
+  resendWindowStart DateTime @default(now())
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+}
+
+// Refresh tokens are opaque random strings stored as SHA-256 hashes.
+// Each refresh rotates the token; reusing a rotated token revokes the user's
+// whole token family (theft detection).
+model RefreshToken {
+  id         String    @id @default(cuid())
+  userId     String
+  tokenHash  String    @unique
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  replacedBy String?
+  createdAt  DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
 }
 
 model UserProfile {
@@ -56,7 +87,7 @@ model GuideProfile {
   id                 String   @id @default(cuid())
   userId             String   @unique
   expertise          String[] @default([])
-  dailyRate          Float?
+  dailyRateCents     Int? // Money is stored in whole cents (USD); the API exposes dollars
   experienceYears    Int?
   verificationStatus String   @default("PENDING")
   createdAt          DateTime @default(now())
@@ -97,7 +128,7 @@ model Listing {
   country      String
   category     ListingCategory
   languages    String[]        @default([])
-  tourFee      Float // Per person or per group
+  tourFeeCents Int // Per person or per group, in cents
   feeType      String          @default("PER_PERSON") // PER_PERSON or PER_GROUP
   duration     Int // Duration in hours
   meetingPoint String?
@@ -122,6 +153,8 @@ model Listing {
   @@index([country])
   @@index([category])
   @@index([status])
+  // Public listing page: WHERE status = 'ACTIVE' AND deletedAt IS NULL ORDER BY createdAt DESC
+  @@index([status, deletedAt, createdAt])
 }
 
 model ListingImage {
@@ -146,33 +179,36 @@ enum BookingStatus {
 }
 
 model Booking {
-  id          String        @id @default(cuid())
-  listingId   String
-  touristId   String
-  guideId     String
-  date        DateTime
-  groupSize   Int
-  totalPrice  Float
-  platformFee Float         @default(0)
-  note        String?
-  status      BookingStatus  @default(PENDING)
-  cancelledAt DateTime?
-  cancelReason String?
-  createdAt   DateTime       @default(now())
-  updatedAt   DateTime       @updatedAt
+  id               String        @id @default(cuid())
+  listingId        String
+  touristId        String
+  guideId          String
+  date             DateTime
+  groupSize        Int
+  totalPriceCents  Int // Includes the platform fee, in cents
+  platformFeeCents Int           @default(0)
+  note             String?
+  status           BookingStatus @default(PENDING)
+  cancelledAt      DateTime?
+  cancelReason     String?
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
 
-  listing Listing @relation(fields: [listingId], references: [id], onDelete: Cascade)
-  tourist User    @relation("TouristBookings", fields: [touristId], references: [id], onDelete: Cascade)
-  guide   User    @relation("GuideBookings", fields: [guideId], references: [id], onDelete: Cascade)
-  payment Payment?
-  review  Review?
+  listing  Listing   @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  tourist  User      @relation("TouristBookings", fields: [touristId], references: [id], onDelete: Cascade)
+  guide    User      @relation("GuideBookings", fields: [guideId], references: [id], onDelete: Cascade)
+  payment  Payment?
+  review   Review?
   messages Message[]
 
   @@index([listingId])
-  @@index([touristId])
-  @@index([guideId])
   @@index([status])
   @@index([date])
+  // "My bookings" lists, newest first (these also cover lookups by touristId / guideId alone)
+  @@index([touristId, createdAt])
+  @@index([guideId, createdAt])
+  // Double-booking check: a guide's confirmed bookings around a date
+  @@index([guideId, date])
 }
 
 enum PaymentStatus {
@@ -183,24 +219,27 @@ enum PaymentStatus {
 }
 
 model Payment {
-  id                    String        @id @default(cuid())
-  bookingId             String        @unique
-  amount                Float
-  currency              String        @default("USD")
-  status                PaymentStatus @default(PENDING)
+  id                      String        @id @default(cuid())
+  bookingId               String        @unique
+  amountCents             Int // In cents
+  currency                String        @default("USD")
+  status                  PaymentStatus @default(PENDING)
   stripeCheckoutSessionId String?
-  stripePaymentIntentId String?
-  stripeCustomerId      String?
-  stripePaymentId       String?
-  paidAt                DateTime?
-  refundedAt            DateTime?
-  createdAt             DateTime      @default(now())
-  updatedAt             DateTime      @updatedAt
+  stripePaymentIntentId   String?
+  stripeCustomerId        String?
+  stripePaymentId         String?
+  paidAt                  DateTime?
+  refundedAt              DateTime?
+  createdAt               DateTime      @default(now())
+  updatedAt               DateTime      @updatedAt
 
   booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
 
-  @@index([bookingId])
+  // bookingId is already indexed by its @unique constraint
   @@index([status])
+  // Stripe webhooks look payments up by these ids
+  @@index([stripeCheckoutSessionId])
+  @@index([stripePaymentIntentId])
 }
 
 model Review {
@@ -208,7 +247,7 @@ model Review {
   bookingId String   @unique
   listingId String
   touristId String
-  rating    Int      // 1-5
+  rating    Int // 1-5
   title     String?
   comment   String?
   createdAt DateTime @default(now())
@@ -218,22 +257,23 @@ model Review {
   listing Listing @relation(fields: [listingId], references: [id], onDelete: Cascade)
   tourist User    @relation(fields: [touristId], references: [id], onDelete: Cascade)
 
-  @@index([bookingId])
-  @@index([listingId])
+  // bookingId is already indexed by its @unique constraint
   @@index([touristId])
+  // Reviews for a listing, newest first (also covers lookups by listingId alone)
+  @@index([listingId, createdAt])
 }
 
 model AvailabilitySlot {
-  id        String   @id @default(cuid())
-  guideId   String
-  date      DateTime // Specific date or null for recurring
-  dayOfWeek Int?     // 0-6 (Sunday-Saturday), null if specific date
-  startTime String   // HH:mm format
-  endTime   String   // HH:mm format
-  isRecurring Boolean @default(false)
-  isActive   Boolean  @default(true)
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id          String   @id @default(cuid())
+  guideId     String
+  date        DateTime // Specific date or null for recurring
+  dayOfWeek   Int? // 0-6 (Sunday-Saturday), null if specific date
+  startTime   String // HH:mm format
+  endTime     String // HH:mm format
+  isRecurring Boolean  @default(false)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
 
   guide User @relation(fields: [guideId], references: [id], onDelete: Cascade)
 
@@ -243,23 +283,23 @@ model AvailabilitySlot {
 }
 
 model Message {
-  id        String   @id @default(cuid())
-  bookingId String
+  id         String    @id @default(cuid())
+  bookingId  String
   fromUserId String
   toUserId   String
   body       String
   readAt     DateTime?
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
 
-  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
-  fromUser User   @relation("MessageSender", fields: [fromUserId], references: [id], onDelete: Cascade)
-  toUser   User   @relation("MessageReceiver", fields: [toUserId], references: [id], onDelete: Cascade)
+  booking  Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  fromUser User    @relation("MessageSender", fields: [fromUserId], references: [id], onDelete: Cascade)
+  toUser   User    @relation("MessageReceiver", fields: [toUserId], references: [id], onDelete: Cascade)
 
-  @@index([bookingId])
   @@index([fromUserId])
   @@index([toUserId])
-  @@index([createdAt])
+  // A booking's conversation in order (also covers lookups by bookingId alone)
+  @@index([bookingId, createdAt])
 }
 
 enum NotificationType {
@@ -283,17 +323,18 @@ model Notification {
   type      NotificationType
   title     String
   message   String
-  dataJson  String?          // JSON string for additional data (bookingId, listingId, etc.)
+  dataJson  String? // JSON string for additional data (bookingId, listingId, etc.)
   readAt    DateTime?
   createdAt DateTime         @default(now())
   updatedAt DateTime         @updatedAt
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@index([userId])
-  @@index([readAt])
-  @@index([createdAt])
   @@index([type])
+  // Unread count: WHERE userId = ? AND readAt IS NULL
+  @@index([userId, readAt])
+  // Notification list, newest first
+  @@index([userId, createdAt])
 }
 
 model Wishlist {
@@ -305,8 +346,8 @@ model Wishlist {
   user    User    @relation("UserWishlist", fields: [userId], references: [id], onDelete: Cascade)
   listing Listing @relation("ListingWishlist", fields: [listingId], references: [id], onDelete: Cascade)
 
+  // The unique index also serves lookups by userId alone
   @@unique([userId, listingId])
-  @@index([userId])
   @@index([listingId])
 }
 
@@ -320,10 +361,10 @@ enum BadgeType {
 }
 
 model UserBadge {
-  id        String     @id @default(cuid())
+  id        String    @id @default(cuid())
   userId    String
   badgeType BadgeType
-  earnedAt  DateTime   @default(now())
+  earnedAt  DateTime  @default(now())
 
   user User @relation("UserBadges", fields: [userId], references: [id], onDelete: Cascade)
 

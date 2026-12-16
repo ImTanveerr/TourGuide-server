@@ -4,7 +4,7 @@ import { SendOTPEmail } from "../templates/send-otp";
 
 // Create Resend client lazily to ensure config is loaded
 function getResendClient() {
-  if (!config.resend.apiKey || config.resend.apiKey === "") {
+  if (!config.resend.apiKey) {
     return null;
   }
   return new Resend(config.resend.apiKey);
@@ -18,39 +18,28 @@ export async function sendOTPEmail(
   otp: string,
   name: string
 ): Promise<void> {
-  // Check if Resend API key is configured
-  if (!config.resend.apiKey || config.resend.apiKey === "") {
-    console.warn(
-      `[Email] Resend API key not configured. OTP for ${email} is: ${otp}`
-    );
-    console.warn(
-      "[Email] In production, configure RESEND_API_KEY environment variable"
-    );
-    return;
-  }
+  // TEMP: print the email and OTP in the terminal so sign-up can be tested
+  // without checking the inbox. Remove this block before going live.
+  console.log(
+    `\n==================== OTP ====================\n` +
+      `  Email: ${email}\n` +
+      `  OTP:   ${otp}\n` +
+      `=============================================\n`
+  );
+  // END TEMP
 
   const resend = getResendClient();
   if (!resend) {
-    console.warn(
-      `[Email] Resend client not available. OTP for ${email} is: ${otp}`
-    );
+    console.warn("[Email] RESEND_API_KEY is not configured; OTP email not sent.");
     return;
   }
 
-  // Validate from email - Gmail addresses are not allowed
+  // Free email providers cannot be used as a Resend sender
   const fromEmail = config.resend.fromEmail;
-  if (
-    fromEmail.includes("@gmail.com") ||
-    fromEmail.includes("@yahoo.com") ||
-    fromEmail.includes("@hotmail.com")
-  ) {
+  if (/@(gmail|yahoo|hotmail)\.com$/i.test(fromEmail)) {
     console.error(
-      `[Email] Invalid from email: ${fromEmail}. Free email providers cannot be used with Resend.`
+      `[Email] Invalid from email: ${fromEmail}. Use onboarding@resend.dev or a verified domain.`
     );
-    console.error(
-      "[Email] Please use onboarding@resend.dev or verify your own domain."
-    );
-    console.warn(`[Email] Development mode - OTP for ${email} is: ${otp}`);
     return;
   }
 
@@ -72,31 +61,13 @@ export async function sendOTPEmail(
 
     if (error) {
       console.error("[Email] Failed to send OTP email:", error);
-      // Log OTP in development for testing purposes
-      if (config.env === "development") {
-        console.warn(`[Email] Development mode - OTP for ${email} is: ${otp}`);
-      }
       // Don't throw - allow registration to succeed even if email fails
       return;
     }
 
-    console.log(`[Email] OTP email sent to ${email}`, data);
+    console.log(`[Email] OTP email sent (id: ${data?.id})`);
   } catch (error) {
     console.error("[Email] Error sending OTP email:", error);
-    // Log OTP in development for testing purposes
-    if (config.env === "development") {
-      console.warn(`[Email] Development mode - OTP for ${email} is: ${otp}`);
-    }
     // Don't throw - allow registration to succeed even if email fails
   }
-}
-
-/**
- * Send verification email (legacy function, kept for backward compatibility)
- */
-export async function sendVerificationEmail(email: string, token: string) {
-  // This is now handled by OTP flow
-  console.log(
-    `[email] Legacy verification email requested for ${email} with token: ${token}`
-  );
 }

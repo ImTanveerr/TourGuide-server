@@ -1,8 +1,6 @@
 import { Request, Response } from "express";
 import httpStatus from "http-status";
 import { prisma } from "../../config/prisma";
-// [OTP DISABLED] Redis is not connected while OTP is paused.
-// import { redis } from "../../config/redis";
 import { config } from "../../config/env";
 import { catchAsync } from "../../utils/catchAsync";
 
@@ -19,11 +17,6 @@ interface HealthStatus {
   version: string;
   services: {
     database: {
-      status: "connected" | "disconnected" | "error";
-      responseTime?: number;
-      error?: string;
-    };
-    redis: {
       status: "connected" | "disconnected" | "error";
       responseTime?: number;
       error?: string;
@@ -73,49 +66,23 @@ const checkDatabase = async (): Promise<{
   } catch (error) {
     return {
       status: "error",
-      error: error instanceof Error ? error.message : "Unknown error",
+      error: config.isProduction
+        ? "Database unreachable"
+        : error instanceof Error
+          ? error.message
+          : "Unknown error",
     };
   }
-};
-
-const checkRedis = async (): Promise<{
-  status: "connected" | "disconnected" | "error";
-  responseTime?: number;
-  error?: string;
-}> => {
-  // [OTP DISABLED] Report Redis as disconnected instead of pinging it.
-  return { status: "disconnected" };
-  // try {
-  //   const start = Date.now();
-  //   await redis.ping();
-  //   const responseTime = Date.now() - start;
-  //
-  //   return {
-  //     status: "connected",
-  //     responseTime,
-  //   };
-  // } catch (error) {
-  //   return {
-  //     status: "error",
-  //     error: error instanceof Error ? error.message : "Unknown error",
-  //   };
-  // }
 };
 
 export const getHealth = catchAsync(async (_req: Request, res: Response) => {
   const uptimeSeconds = Math.floor((Date.now() - startTime) / 1000);
   const memoryUsage = process.memoryUsage();
 
-  // Check all services in parallel
-  const [databaseStatus, redisStatus] = await Promise.all([
-    checkDatabase(),
-    checkRedis(),
-  ]);
+  const databaseStatus = await checkDatabase();
 
   // Determine overall health status
   let overallStatus: "healthy" | "degraded" | "unhealthy" = "healthy";
-  // [OTP DISABLED] Redis is ignored here while OTP is paused.
-  // Restore: databaseStatus.status !== "connected" || redisStatus.status !== "connected"
   if (databaseStatus.status !== "connected") {
     overallStatus = "unhealthy";
   }
@@ -131,7 +98,6 @@ export const getHealth = catchAsync(async (_req: Request, res: Response) => {
     version: process.env.npm_package_version || "1.0.0",
     services: {
       database: databaseStatus,
-      redis: redisStatus,
     },
     system: {
       memory: {

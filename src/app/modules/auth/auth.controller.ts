@@ -1,9 +1,41 @@
 import { Request, Response } from "express";
 import httpStatus from "http-status";
+
 import { config } from "../../config/env";
 import { catchAsync } from "../../utils/catchAsync";
 import { sendResponse } from "../../utils/sendResponse";
+import {
+  REFRESH_COOKIE_NAME,
+  refreshCookieOptions,
+} from "../../utils/userTokens";
 import { AuthService } from "./auth.service";
+
+/**
+ * The refresh token only ever travels in an httpOnly cookie. Responses carry
+ * just the short-lived access token, which the client keeps in memory/storage.
+ */
+const sendSession = (
+  res: Response,
+  tokens: { accessToken: string; refreshToken: string },
+  message: string
+) => {
+  res.cookie(REFRESH_COOKIE_NAME, tokens.refreshToken, refreshCookieOptions());
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message,
+    data: {
+      accessToken: tokens.accessToken,
+      expiresIn: config.jwt.accessExpiresIn,
+    },
+  });
+};
+
+const clearSessionCookie = (res: Response) => {
+  // maxAge must not be passed to clearCookie
+  const { maxAge: _maxAge, ...options } = refreshCookieOptions();
+  res.clearCookie(REFRESH_COOKIE_NAME, options);
+};
 
 export const AuthController = {
   register: catchAsync(async (req: Request, res: Response) => {
@@ -13,50 +45,33 @@ export const AuthController = {
       statusCode: httpStatus.CREATED,
       success: true,
       message:
-        // [OTP DISABLED] Restore: "Registration successful. Please verify your email with the OTP sent to your inbox.",
-        "Registration successful. You can now log in.",
-      data: {
-        user: result.user,
-      },
+        "Registration successful. Please verify your email with the code sent to your inbox.",
+      data: { user: result.user },
     });
   }),
 
   login: catchAsync(async (req: Request, res: Response) => {
     const tokens = await AuthService.login(req.body);
-
-    // In a future iteration, refreshToken can be moved to an httpOnly cookie.
-    const { accessToken, refreshToken } = tokens;
-
-    // For now we return both tokens in the JSON response so that
-    // the frontend can manage them via a shared storage helper.
-
-    sendResponse(res, {
-      statusCode: httpStatus.OK,
-      success: true,
-      message: "Login successful",
-      data: {
-        accessToken,
-        refreshToken,
-        expiresIn: config.jwt.accessExpiresIn,
-      },
-    });
+    sendSession(res, tokens, "Login successful");
   }),
 
   verifyOTP: catchAsync(async (req: Request, res: Response) => {
     const { email, otp } = req.body as { email: string; otp: string };
 
-    const tokens = await AuthService.verifyOTP(email, otp);
+    const result = await AuthService.verifyOTP(email, otp);
 
-    sendResponse(res, {
-      statusCode: httpStatus.OK,
-      success: true,
-      message: "Email verified successfully",
-      data: {
-        accessToken: tokens.accessToken,
-        refreshToken: tokens.refreshToken,
-        expiresIn: config.jwt.accessExpiresIn,
-      },
-    });
+    if (result.needsApproval) {
+      sendResponse(res, {
+        statusCode: httpStatus.OK,
+        success: true,
+        message:
+          "Email verified. Your account is pending approval by an administrator.",
+        data: { needsApproval: true },
+      });
+      return;
+    }
+
+    sendSession(res, result.tokens, "Email verified successfully");
   }),
 
   resendOTP: catchAsync(async (req: Request, res: Response) => {
@@ -67,7 +82,31 @@ export const AuthController = {
     sendResponse(res, {
       statusCode: httpStatus.OK,
       success: true,
-      message: "OTP has been resent to your email",
+      message: "If the account needs verification, a new code has been sent.",
+      data: null,
+    });
+  }),
+
+  refresh: catchAsync(async (req: Request, res: Response) => {
+    try {
+      const tokens = await AuthService.refresh(
+        req.cookies?.[REFRESH_COOKIE_NAME]
+      );
+      sendSession(res, tokens, "Session refreshed");
+    } catch (error) {
+      clearSessionCookie(res);
+      throw error;
+    }
+  }),
+
+  logout: catchAsync(async (req: Request, res: Response) => {
+    await AuthService.logout(req.cookies?.[REFRESH_COOKIE_NAME]);
+    clearSessionCookie(res);
+
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "Logged out",
       data: null,
     });
   }),
@@ -80,9 +119,7 @@ export const AuthController = {
       statusCode: httpStatus.OK,
       success: true,
       message: "User profile retrieved successfully",
-      data: {
-        user,
-      },
+      data: { user },
     });
   }),
 };

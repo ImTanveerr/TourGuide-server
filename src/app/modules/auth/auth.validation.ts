@@ -12,7 +12,8 @@ export const registerSchema = z.object({
     name: z.string().min(2),
     email: z.string().email(),
     password: z.string().min(6),
-    role: z.enum(["TOURIST", "GUIDE", "ADMIN"]).optional(),
+    // Admin accounts are created by the seed script, never by sign-up.
+    role: z.enum(["TOURIST", "GUIDE"]).optional(),
   }),
 });
 

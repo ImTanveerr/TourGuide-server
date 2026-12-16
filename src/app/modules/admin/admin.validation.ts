@@ -49,6 +49,7 @@ export const getBookingsQuerySchema = z.object({
     listingId: z.string().optional(),
     dateFrom: z.string().optional(),
     dateTo: z.string().optional(),
+    search: z.string().max(100).optional(),
     page: z.string().optional(),
     limit: z.string().optional(),
     sort: z.string().optional(),
