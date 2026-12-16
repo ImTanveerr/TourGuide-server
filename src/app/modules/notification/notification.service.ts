@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import httpStatus from "http-status";
 import { prisma } from "../../config/prisma";
 import { AppError } from "../../errorHelpers/AppError";
@@ -8,6 +9,7 @@ import {
   INotificationResponse,
   NotificationType,
 } from "./notification.interface";
+import { NotificationRecord } from "../../interfaces/prisma.types";
 
 export const NotificationService = {
   async createNotification(
@@ -64,7 +66,7 @@ export const NotificationService = {
     notifications: INotificationResponse[];
     meta: { page: number; limit: number; totalPage: number; total: number };
   }> {
-    const baseFilter: any = { userId };
+    const baseFilter: Prisma.NotificationWhereInput = { userId };
 
     // Filter by read status if provided
     if (query.read === "true") {
@@ -74,13 +76,13 @@ export const NotificationService = {
     }
 
     // Use QueryBuilder for consistent query handling
-    const queryBuilder = new QueryBuilder(prisma.notification, query)
+    const queryBuilder = new QueryBuilder<Prisma.NotificationWhereInput>(prisma.notification, query)
       .filter(baseFilter)
       .sort({ createdAt: "desc" })
       .paginate();
 
     const [notifications, meta] = await Promise.all([
-      queryBuilder.build(),
+      queryBuilder.build<NotificationRecord>(),
       queryBuilder.getMeta(),
     ]);
 
@@ -141,7 +143,7 @@ export const NotificationService = {
   },
 
   // Helper method to map Prisma notification to response format
-  mapNotificationToResponse(notification: any): INotificationResponse {
+  mapNotificationToResponse(notification: NotificationRecord): INotificationResponse {
     return {
       id: notification.id,
       userId: notification.userId,

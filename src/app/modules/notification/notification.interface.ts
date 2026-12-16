@@ -30,7 +30,7 @@ export interface CreateNotificationPayload {
   type: NotificationType;
   title: string;
   message: string;
-  dataJson?: Record<string, any>;
+  dataJson?: Record<string, unknown>;
 }
 
 
