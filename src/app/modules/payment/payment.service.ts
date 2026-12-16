@@ -1,15 +1,17 @@
+import { Prisma } from "@prisma/client";
 import Stripe from "stripe";
 import httpStatus from "http-status";
 import { prisma } from "../../config/prisma";
 import { config } from "../../config/env";
 import { AppError } from "../../errorHelpers/AppError";
-import { BookingService } from "../booking/booking.service";
 import { NotificationService } from "../notification/notification.service";
 import { NotificationType } from "../notification/notification.interface";
 import {
   IPaymentResponse,
   PaymentStatus,
 } from "./payment.interface";
+import { PaymentRecord } from "../../interfaces/prisma.types";
+import { fromCents } from "../../utils/money";
 
 // Initialize Stripe
 const stripe = config.stripe.secretKey
@@ -82,7 +84,7 @@ export const PaymentService = {
       payment = await prisma.payment.create({
         data: {
           bookingId,
-          amount: booking.totalPrice,
+          amountCents: booking.totalPriceCents,
           currency: "USD",
           status: "PENDING",
         },
@@ -101,7 +103,7 @@ export const PaymentService = {
               name: booking.listing.title,
               description: `Tour booking for ${booking.date.toLocaleDateString()} - ${booking.groupSize} person(s)`,
             },
-            unit_amount: Math.round(booking.totalPrice * 100), // Convert to cents
+            unit_amount: booking.totalPriceCents, // Stripe also counts in cents
           },
           quantity: 1,
         },
@@ -160,7 +162,8 @@ export const PaymentService = {
 
     // Handle different event types
     switch (event.type) {
-      case "checkout.session.completed": {
+      case "checkout.session.completed":
+      case "checkout.session.async_payment_succeeded": {
         const session = event.data.object as Stripe.Checkout.Session;
         await this.handleCheckoutCompleted(session);
         break;
@@ -189,6 +192,76 @@ export const PaymentService = {
     }
   },
 
+  /**
+   * Marks the payment SUCCEEDED and the booking PAID in one transaction.
+   * Stripe may deliver the same event more than once; the conditional updates
+   * make a repeat delivery a no-op, so notifications are only sent once.
+   */
+  async markBookingPaid(
+    bookingId: string,
+    paymentWhere: Prisma.PaymentWhereInput,
+    paymentData: Prisma.PaymentUpdateManyMutationInput
+  ): Promise<void> {
+    const result = await prisma.$transaction(async (tx) => {
+      const paymentUpdate = await tx.payment.updateMany({
+        where: { bookingId, status: { not: "SUCCEEDED" }, ...paymentWhere },
+        data: { ...paymentData, status: "SUCCEEDED", paidAt: new Date() },
+      });
+
+      if (paymentUpdate.count === 0) {
+        return { changed: false as const };
+      }
+
+      // Only an ACCEPTED booking becomes PAID. If it was cancelled meanwhile,
+      // the money must be refunded manually, so log it loudly.
+      const bookingUpdate = await tx.booking.updateMany({
+        where: { id: bookingId, status: "ACCEPTED" },
+        data: { status: "PAID" },
+      });
+      if (bookingUpdate.count === 0) {
+        console.error(
+          `[Payment] Payment succeeded for booking ${bookingId}, but the booking is no longer ACCEPTED. Refund required.`
+        );
+      }
+
+      const booking = await tx.booking.findUnique({
+        where: { id: bookingId },
+        include: { listing: { select: { title: true } } },
+      });
+      return { changed: true as const, booking };
+    });
+
+    if (!result.changed || !result.booking) {
+      console.log(`[Payment] Event for booking ${bookingId} already processed`);
+      return;
+    }
+
+    const { booking } = result;
+    const notify = (userId: string, title: string, message: string) =>
+      NotificationService.createNotification({
+        userId,
+        type: NotificationType.PAYMENT_RECEIVED,
+        title,
+        message,
+        dataJson: { bookingId, listingId: booking.listingId },
+      }).catch((error: unknown) => {
+        console.error("[Payment] Failed to send notification:", error);
+      });
+
+    await Promise.all([
+      notify(
+        booking.touristId,
+        "Payment Successful!",
+        `Your payment for "${booking.listing.title}" has been confirmed. Your tour is booked!`
+      ),
+      notify(
+        booking.guideId,
+        "Payment Received",
+        `Payment has been received for booking "${booking.listing.title}".`
+      ),
+    ]);
+  },
+
   async handleCheckoutCompleted(
     session: Stripe.Checkout.Session
   ): Promise<void> {
@@ -199,70 +272,25 @@ export const PaymentService = {
       return;
     }
 
-    // Check if already processed (idempotency)
-    const existingPayment = await prisma.payment.findFirst({
-      where: {
-        bookingId,
-        stripePaymentId: session.payment_intent as string,
-      },
-    });
-
-    if (existingPayment && existingPayment.status === "SUCCEEDED") {
-      console.log(`Payment already processed for booking ${bookingId}`);
+    // Async payment methods complete later (async_payment_succeeded).
+    if (session.payment_status !== "paid") {
       return;
     }
 
-    // Update payment record
-    await prisma.payment.updateMany({
-      where: {
-        bookingId,
-        stripeCheckoutSessionId: session.id,
-      },
-      data: {
-        status: "SUCCEEDED",
-        stripePaymentIntentId: session.payment_intent as string,
-        stripeCustomerId: session.customer as string,
-        stripePaymentId: session.payment_intent as string,
-        paidAt: new Date(),
-      },
-    });
+    const paymentIntentId =
+      typeof session.payment_intent === "string" ? session.payment_intent : undefined;
+    const customerId =
+      typeof session.customer === "string" ? session.customer : undefined;
 
-    // Get booking details for notification
-    const booking = await prisma.booking.findUnique({
-      where: { id: bookingId },
-      include: { listing: true },
-    });
-
-    // Update booking status to PAID
-    await prisma.booking.update({
-      where: { id: bookingId },
-      data: { status: "PAID" },
-    });
-
-    // Send notifications
-    if (booking) {
-      // Notify tourist
-      await NotificationService.createNotification({
-        userId: booking.touristId,
-        type: NotificationType.PAYMENT_RECEIVED,
-        title: "Payment Successful!",
-        message: `Your payment for "${booking.listing.title}" has been confirmed. Your tour is booked!`,
-        dataJson: { bookingId, listingId: booking.listingId },
-      }).catch((error: unknown) => {
-        console.error("[Payment] Failed to send notification:", error);
-      });
-
-      // Notify guide
-      await NotificationService.createNotification({
-        userId: booking.guideId,
-        type: NotificationType.PAYMENT_RECEIVED,
-        title: "Payment Received",
-        message: `Payment has been received for booking "${booking.listing.title}".`,
-        dataJson: { bookingId, listingId: booking.listingId },
-      }).catch((error: unknown) => {
-        console.error("[Payment] Failed to send notification:", error);
-      });
-    }
+    await this.markBookingPaid(
+      bookingId,
+      { stripeCheckoutSessionId: session.id },
+      {
+        stripePaymentIntentId: paymentIntentId,
+        stripePaymentId: paymentIntentId,
+        stripeCustomerId: customerId,
+      }
+    );
   },
 
   async handlePaymentIntentSucceeded(
@@ -271,69 +299,58 @@ export const PaymentService = {
     const bookingId = paymentIntent.metadata?.bookingId;
 
     if (!bookingId) {
-      console.error("No booking ID found in PaymentIntent metadata");
+      // Checkout sessions don't copy metadata onto the PaymentIntent; those
+      // payments are handled by checkout.session.completed instead.
       return;
     }
 
-    // Update payment record
-    await prisma.payment.updateMany({
-      where: {
-        bookingId,
-        stripePaymentIntentId: paymentIntent.id,
-      },
-      data: {
-        status: "SUCCEEDED",
+    await this.markBookingPaid(
+      bookingId,
+      { stripePaymentIntentId: paymentIntent.id },
+      {
         stripePaymentId: paymentIntent.id,
-        stripeCustomerId: paymentIntent.customer as string,
-        paidAt: new Date(),
-      },
-    });
-
-    // Update booking status
-    await prisma.booking.update({
-      where: { id: bookingId },
-      data: { status: "PAID" },
-    });
+        stripeCustomerId:
+          typeof paymentIntent.customer === "string"
+            ? paymentIntent.customer
+            : undefined,
+      }
+    );
   },
 
-  async handleRefund(
-    charge: Stripe.Charge
-  ): Promise<void> {
-    const paymentId = charge.payment_intent as string | undefined || charge.id;
+  async handleRefund(charge: Stripe.Charge): Promise<void> {
+    const paymentIntentId =
+      typeof charge.payment_intent === "string" ? charge.payment_intent : undefined;
+    const paymentId = paymentIntentId || charge.id;
 
-    if (!paymentId) {
-      console.error("No payment ID found in refund event");
-      return;
-    }
+    // Payment and booking change together or not at all.
+    await prisma.$transaction(async (tx) => {
+      const payment = await tx.payment.findFirst({
+        where: {
+          OR: [
+            { stripePaymentId: paymentId },
+            { stripePaymentIntentId: paymentId },
+          ],
+        },
+      });
 
-    // Find payment by Stripe payment ID
-    const payment = await prisma.payment.findFirst({
-      where: {
-        OR: [
-          { stripePaymentId: paymentId as string },
-          { stripePaymentIntentId: paymentId as string },
-        ],
-      },
-    });
+      if (!payment) {
+        console.error(`Payment not found for refund: ${paymentId}`);
+        return;
+      }
 
-    if (!payment) {
-      console.error(`Payment not found for refund: ${paymentId}`);
-      return;
-    }
+      if (payment.status === "REFUNDED") {
+        return; // repeat delivery
+      }
 
-    // Update payment status
-    await prisma.payment.update({
-      where: { id: payment.id },
-      data: {
-        status: "REFUNDED",
-        refundedAt: new Date(),
-      },
-    });
+      await tx.payment.update({
+        where: { id: payment.id },
+        data: { status: "REFUNDED", refundedAt: new Date() },
+      });
 
-    // Update booking status
-    await prisma.booking.update({
-      where: { id: payment.bookingId },
-      data: { status: "CANCELLED" },
+      await tx.booking.update({
+        where: { id: payment.bookingId },
+        data: { status: "CANCELLED", cancelledAt: new Date() },
+      });
     });
   },
 
@@ -424,11 +441,11 @@ export const PaymentService = {
   },
 
   // Helper method to map Prisma payment to response format
-  mapPaymentToResponse(payment: any): IPaymentResponse {
+  mapPaymentToResponse(payment: PaymentRecord): IPaymentResponse {
     return {
       id: payment.id,
       bookingId: payment.bookingId,
-      amount: payment.amount,
+      amount: fromCents(payment.amountCents),
       currency: payment.currency,
       status: payment.status as PaymentStatus,
       stripeCheckoutSessionId: payment.stripeCheckoutSessionId,
