@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { checkAuth } from "../../middlewares/checkAuth";
+import { checkAuth, optionalAuth } from "../../middlewares/checkAuth";
 import { requireGuide } from "../../middlewares/requireRole";
 import { validateRequest } from "../../middlewares/validateRequest";
 import { AvailabilityController } from "./availability.controller";
@@ -33,7 +33,7 @@ router.post(
  */
 router.get(
   "/",
-  checkAuth, // Optional - middleware will allow request even if no token
+  optionalAuth, // public; a signed-in guide without ?guideId sees their own slots
   validateRequest(getAvailabilitySlotsSchema),
   AvailabilityController.getAvailabilitySlots
 );

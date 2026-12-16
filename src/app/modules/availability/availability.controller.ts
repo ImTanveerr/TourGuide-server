@@ -20,13 +20,13 @@ export const AvailabilityController = {
   }),
 
   getAvailabilitySlots: catchAsync(async (req: Request, res: Response) => {
-    // If user is authenticated and is a guide, filter by their guideId
-    // Otherwise, use guideId from query params if provided
+    // An explicit ?guideId (e.g. a public tour page) always wins; otherwise a
+    // signed-in guide sees their own slots.
     let guideId: string | undefined;
-    if (req.user?.userId && req.user?.role === "GUIDE") {
-      guideId = req.user.userId;
-    } else if (req.query.guideId) {
+    if (req.query.guideId) {
       guideId = req.query.guideId as string;
+    } else if (req.user?.role === "GUIDE") {
+      guideId = req.user.userId;
     }
     
     const { slots, meta } = await AvailabilityService.getAvailabilitySlots(
