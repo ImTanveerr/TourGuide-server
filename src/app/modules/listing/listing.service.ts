@@ -1,12 +1,17 @@
+import { Prisma } from "@prisma/client";
 import httpStatus from "http-status";
 import { prisma } from "../../config/prisma";
 import { AppError } from "../../errorHelpers/AppError";
 import { QueryBuilder } from "../../utils/QueryBuilder";
+import { UserRole } from "../auth/auth.interface";
 import {
+  FeeType,
   ICreateListingPayload,
   IListingResponse,
   IUpdateListingPayload,
 } from "./listing.interface";
+import { ListingRecord } from "../../interfaces/prisma.types";
+import { fromCents, toCents } from "../../utils/money";
 
 export const ListingService = {
   async createListing(
@@ -40,7 +45,7 @@ export const ListingService = {
         country: payload.country,
         category: payload.category,
         languages: payload.languages,
-        tourFee: payload.tourFee,
+        tourFeeCents: toCents(payload.tourFee),
         feeType: payload.feeType || "PER_PERSON",
         duration: payload.duration,
         meetingPoint: payload.meetingPoint,
@@ -65,7 +70,10 @@ export const ListingService = {
     return this.mapListingToResponse(listing);
   },
 
-  async getListingById(listingId: string): Promise<IListingResponse> {
+  async getListingById(
+    listingId: string,
+    viewer?: { userId: string; role: UserRole }
+  ): Promise<IListingResponse> {
     const listing = await prisma.listing.findUnique({
       where: { id: listingId },
       include: {
@@ -96,33 +104,54 @@ export const ListingService = {
       throw new AppError(httpStatus.NOT_FOUND, "Listing not found");
     }
 
-    // Check if listing is active (unless admin)
-    if (listing.status !== "ACTIVE" && listing.deletedAt) {
+    // Only active listings are public. Drafts, inactive and blocked listings
+    // are visible to their guide and to admins only. (Previously anyone with
+    // the id could open a draft or blocked listing.)
+    const isPublic = listing.status === "ACTIVE" && !listing.deletedAt;
+    const isOwner = viewer?.role === "GUIDE" && viewer.userId === listing.guideId;
+    const isAdmin = viewer?.role === "ADMIN";
+    if (!isPublic && !isOwner && !isAdmin) {
       throw new AppError(httpStatus.NOT_FOUND, "Listing not found");
     }
 
     return this.mapListingToResponse(listing);
   },
 
-  async getListings(query: Record<string, string>): Promise<{
+  async getListings(
+    query: Record<string, string>,
+    viewer?: { userId: string; role: UserRole }
+  ): Promise<{
     listings: IListingResponse[];
     meta: { page: number; limit: number; totalPage: number; total: number };
   }> {
-    // Build default filters
-    const defaultFilters: any = {
+    const defaultFilters: Prisma.ListingWhereInput = {
       deletedAt: null, // Only non-deleted listings
     };
 
-    // Filter by status (default to ACTIVE for public, but allow all for guides/admins)
-    if (query.status) {
-      defaultFilters.status = query.status;
-    } else if (!query.guideId) {
-      // Public listings default to ACTIVE
+    // Anonymous visitors and other users only ever see ACTIVE listings.
+    // A guide viewing their own listings, or an admin, may filter by any status.
+    const canSeeAllStatuses =
+      viewer?.role === "ADMIN" ||
+      (viewer?.role === "GUIDE" && query.guideId === viewer.userId);
+
+    if (!canSeeAllStatuses) {
       defaultFilters.status = "ACTIVE";
+    } else if (query.status) {
+      defaultFilters.status = query.status as Prisma.ListingWhereInput["status"];
     }
 
-    // Use QueryBuilder for consistent query handling
-    const queryBuilder = new QueryBuilder(prisma.listing, query)
+    const queryBuilder = new QueryBuilder<Prisma.ListingWhereInput>(prisma.listing, query, {
+      allowedFilters: [
+        "guideId",
+        "city",
+        "country",
+        "category",
+        "language",
+        "minPrice",
+        "maxPrice",
+        "status",
+      ],
+    })
       .filter(defaultFilters)
       .search(["title", "description", "city"])
       .sort({ createdAt: "desc" })
@@ -135,7 +164,7 @@ export const ListingService = {
 
     // Get listings and metadata
     const [listings, meta] = await Promise.all([
-      queryBuilder.build(),
+      queryBuilder.build<ListingRecord>(),
       queryBuilder.getMeta(),
     ]);
 
@@ -187,7 +216,7 @@ export const ListingService = {
         country: payload.country,
         category: payload.category,
         languages: payload.languages,
-        tourFee: payload.tourFee,
+        tourFeeCents: payload.tourFee === undefined ? undefined : toCents(payload.tourFee),
         feeType: payload.feeType,
         duration: payload.duration,
         meetingPoint: payload.meetingPoint,
@@ -243,7 +272,7 @@ export const ListingService = {
   },
 
   // Helper method to map Prisma listing to response format
-  mapListingToResponse(listing: any): IListingResponse {
+  mapListingToResponse(listing: ListingRecord): IListingResponse {
     return {
       id: listing.id,
       guideId: listing.guideId,
@@ -254,8 +283,8 @@ export const ListingService = {
       country: listing.country,
       category: listing.category,
       languages: listing.languages,
-      tourFee: listing.tourFee,
-      feeType: listing.feeType,
+      tourFee: fromCents(listing.tourFeeCents),
+      feeType: listing.feeType as FeeType,
       duration: listing.duration,
       meetingPoint: listing.meetingPoint,
       meetingLat: listing.meetingLat,
@@ -264,7 +293,7 @@ export const ListingService = {
       status: listing.status,
       avgRating: listing.avgRating,
       totalReviews: listing.totalReviews,
-      images: listing.images.map((img: any) => ({
+      images: listing.images.map((img) => ({
         id: img.id,
         listingId: img.listingId,
         url: img.url,
@@ -277,7 +306,6 @@ export const ListingService = {
         ? {
             id: listing.guide.id,
             name: listing.guide.name,
-            email: listing.guide.email,
             profile: listing.guide.profile
               ? {
                   avatarUrl: listing.guide.profile.avatarUrl,
@@ -290,7 +318,10 @@ export const ListingService = {
             guideProfile: listing.guide.guideProfile
               ? {
                   expertise: listing.guide.guideProfile.expertise,
-                  dailyRate: listing.guide.guideProfile.dailyRate,
+                  dailyRate:
+                    listing.guide.guideProfile.dailyRateCents === null
+                      ? null
+                      : fromCents(listing.guide.guideProfile.dailyRateCents),
                   experienceYears: listing.guide.guideProfile.experienceYears,
                   verificationStatus:
                     listing.guide.guideProfile.verificationStatus,
@@ -299,7 +330,7 @@ export const ListingService = {
           }
         : undefined,
       reviews: listing.reviews
-        ? listing.reviews.map((review: any) => ({
+        ? listing.reviews.map((review) => ({
             id: review.id,
             rating: review.rating,
             title: review.title,
